@@ -3,25 +3,37 @@
   import InboxOutlined from '@ant-design/icons-svg/es/asn/InboxOutlined';
   import FilterOutlined from '@ant-design/icons-svg/es/asn/FilterOutlined';
   import ClearOutlined from '@ant-design/icons-svg/es/asn/ClearOutlined';
+  import CloseOutlined from '@ant-design/icons-svg/es/asn/CloseOutlined';
+  import FileOutlined from '@ant-design/icons-svg/es/asn/FileOutlined';
+  import PaperClipOutlined from '@ant-design/icons-svg/es/asn/PaperClipOutlined';
+  import PlusOutlined from '@ant-design/icons-svg/es/asn/PlusOutlined';
+  import ReloadOutlined from '@ant-design/icons-svg/es/asn/ReloadOutlined';
   import { createEventDispatcher, onDestroy, onMount, tick } from 'svelte';
   import { Terminal } from 'xterm';
   import { FitAddon } from '@xterm/addon-fit';
 
   import AntIcon from '../components/AntIcon.svelte';
+  import AgentSteps from '../components/AgentSteps.svelte';
+  import MarkdownContent from '../components/MarkdownContent.svelte';
   import { getAutomationRun, listAutomationEvents, listAutomationTasks, listRecentAutomationRuns, runAutomationTaskNow, type AutomationTask } from '../api/loaders';
   import { createAgentDefinitionSession, listAgentDefinitions, type AgentDefinition } from '../api/agents';
   import { listWorkspacePresets, type WorkspacePreset } from '../api/config';
   import {
     getWorkSessionStatus,
+    deleteWorkSessionAttachment,
     listWorkSessionCells,
     listWorkSessionEvents,
     listWorkSessions,
     resumeWorkSession,
     sendWorkSessionMessageStream,
     stopWorkSession,
+    uploadWorkSessionAttachment,
     watchWorkSession,
+    type WorkSession,
+    type WorkSessionAttachment,
   } from '../api/sessions';
   import { automationRunToRun, sessionToRun, type ProductRun } from '../model/runs';
+  import { composeAgentMessage, parseAgentMessage, type MessageAttachment } from '../model/messageAttachments';
   import { CellType } from '@chaitin-ai/agent-compose-client/agentcompose/v1/agentcompose_pb.js';
   import { defaultGuestImage } from '../model/runtime';
   import { appPath } from '../paths';
@@ -40,6 +52,14 @@
   type RunSourceFilter = 'all' | 'manual' | 'task';
   type TimeFilter = 'all' | 'today' | '7d' | '30d';
   type AuxiliaryPanelKind = 'none' | 'run' | 'task' | 'artifact' | 'system';
+  type ComposerAttachment = {
+    localId: string;
+    file: File;
+    status: 'uploading' | 'uploaded' | 'error';
+    error: string;
+    controller: AbortController | null;
+    uploaded: WorkSessionAttachment | null;
+  };
   type AgentObservation = {
     key: string;
     agentId: string;
@@ -181,6 +201,13 @@
   let runSourceFilter: RunSourceFilter = 'all';
   let runTimeFilter: TimeFilter = 'all';
   let messageText = '';
+  let messageComposing = false;
+  let messageAttachments: ComposerAttachment[] = [];
+  let messageAttachmentRunId = '';
+  let messageFileInput: HTMLInputElement | null = null;
+  let messageDragDepth = 0;
+  let messageDragging = false;
+  let messageAttachmentSequence = 0;
   let activeDetailTab: 'result' | 'input' | 'events' | 'artifacts' = 'result';
   let activeGroupTab: GroupTab = 'runs';
   let timelineFilter: TimelineFilter = 'all';
@@ -189,7 +216,8 @@
   let timelineControlVersion = 0;
   let pendingLegacyRunIdMode = false;
   let showAllTaskTimeline = false;
-  let sendingMessage = false;
+  let activeMessageStreams = new Map<string, AbortController>();
+  let stoppingMessageRunIds = new Set<string>();
   let detailLoading = false;
   let groupDetailLoading = false;
   let sessionAction: { runId: string; type: 'stop' | 'resume' } | null = null;
@@ -205,9 +233,10 @@
   let copiedId = '';
   let copyNotice: { text: string; ok: boolean } | null = null;
   let watchAbort: AbortController | null = null;
-  let messageAbort: AbortController | null = null;
+  const activeMessageCellIds = new Map<string, string>();
+  const createdSessionWaiters = new Map<string, AbortController>();
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-  let pendingCellChunks = new Map<string, string>();
+  let pendingCellChunks = new Map<string, { content: string; thinking: string }>();
   let messageScroll: HTMLDivElement | null = null;
   let messageScrollFrame = 0;
   let terminalVisibleIds = new Set<string>();
@@ -246,6 +275,7 @@
   $: automationTaskItems = conversationTaskItems.filter((item) => item.kind === 'automation_task');
   $: selectedRun = selectedRunId ? currentAgentBaseRuns.find((run) => run.id === selectedRunId) || selectedAgentObservation?.runs.find((run) => run.id === selectedRunId) || null : null;
   $: selectedChatRun = resolveSelectedChatRun(workbenchMode, selectedConversationId, selectedRunId, selectedAgentObservation, currentAgentRuns, currentAgentBaseRuns);
+  $: syncMessageAttachmentRun(selectedChatRun?.id || '');
   $: timelineCriteria = {
     taskId: selectedTaskId,
     timeRange: timelineTimeRange,
@@ -309,6 +339,9 @@
   onDestroy(() => {
     stopWatching();
     stopSendingMessage();
+    for (const controller of createdSessionWaiters.values()) controller.abort();
+    createdSessionWaiters.clear();
+    discardMessageAttachments(messageAttachmentRunId, messageAttachments);
     if (copiedTimer) {
       clearTimeout(copiedTimer);
     }
@@ -1231,6 +1264,15 @@
         auxiliaryPanelKind = 'none';
         sidePanelOpen = false;
         void loadRunDetail(run);
+      } else {
+        selectedRunId = '';
+        selectedConversationId = '';
+        conversationId = '';
+        selectedContextKey = 'overview';
+        selectedTaskId = '';
+        taskFilter = '';
+        auxiliaryPanelKind = 'none';
+        sidePanelOpen = false;
       }
     }
     updateURL();
@@ -1500,8 +1542,14 @@
     window.location.assign(appPath(`/agents?agent=${encodeURIComponent(agent.agentId)}`));
   }
 
+  function canCreateAgentConversation(agent: AgentObservation | null): boolean {
+    if (!agent?.agentId || agent.deleted || !agent.enabled) return false;
+    const definition = agentDefinitions.find((item) => item.id === agent.agentId);
+    return Boolean(definition && !definition.deletedAt && definition.enabled && definition.availability === '可用');
+  }
+
   function goAgentManualRun(agent: AgentObservation): void {
-    if (!agent.agentId || agent.deleted) return;
+    if (running || !canCreateAgentConversation(agent)) return;
     const def = agentDefinitions.find((item) => item.id === agent.agentId);
     if (!def) {
       window.location.assign(appPath(`/agents?agent=${encodeURIComponent(agent.agentId)}`));
@@ -1511,11 +1559,11 @@
   }
 
   function openRun(agent: AgentDefinition): void {
+    if (running || agent.deletedAt || !agent.enabled || agent.availability !== '可用') return;
     runAgent = agent;
     runWorkspaceMode = agent.workFiles.source === 'git' || agent.workFiles.source === 'file' ? agent.workFiles.source : 'empty';
     runWorkspaceId = agent.workspaceId;
     runTask = '';
-    running = false;
     error = '';
     message = '';
   }
@@ -1542,9 +1590,11 @@
   }
 
   async function runSelectedAgent(): Promise<void> {
-    if (!runAgent) return;
+    if (!runAgent || running) return;
     const agent = runAgent;
     const initialMessage = runTask.trim();
+    const workspaceMode = runWorkspaceMode;
+    const workspaceId = runWorkspaceId;
     const tempId = `s-${Date.now().toString(36)}`;
     const mark = new Date().toISOString();
     const pending: ProductRun = {
@@ -1575,31 +1625,10 @@
       artifacts: [],
     };
 
-    const ctx = {
-      tempId,
-      agent,
-      initialMessage,
-      pending,
-      resolved: false,
-      statusPollTimer: null as ReturnType<typeof setTimeout> | null,
-      initialMessageSent: false,
-    };
-
     running = true;
     error = '';
     message = '';
-
-    function cleanup(): void {
-      if (ctx.statusPollTimer) clearTimeout(ctx.statusPollTimer);
-    }
-
-    function resolve(): void {
-      if (ctx.resolved) return;
-      ctx.resolved = true;
-      running = false;
-      cleanup();
-    }
-
+    if (agentStatusFilter === 'empty') agentStatusFilter = 'all';
     runs = sortRunsByUpdatedTime([pending, ...runs]);
     selectedAgentId = agent.id;
     selectedRunId = tempId;
@@ -1612,87 +1641,138 @@
     selectedContextKey = `manual:${tempId}`;
     closeRun();
 
-    function updateTemp(partial: Partial<ProductRun>): void {
-      if (ctx.resolved) return;
-      runs = sortRunsByUpdatedTime(runs.map((r) => r.id === tempId ? { ...r, ...partial } : r));
-    }
+    try {
+      const sessionId = await createAgentDefinitionSession({
+        agentId: agent.id,
+        title: pending.title,
+        workspaceId: workspaceMode === 'git' || workspaceMode === 'file' ? workspaceId : '',
+        driver: agent.driver || 'docker',
+        guestImage: agent.guestImage,
+        message: '',
+        provider: agent.provider,
+      });
+      if (!sessionId) throw new Error('服务器未返回会话 ID');
 
-    updateTemp({ status: '等待中', rawStatus: 'PENDING' });
-
-    function startStatusFallbackPoll(sessionId: string): void {
-      if (ctx.statusPollTimer) clearTimeout(ctx.statusPollTimer);
-      async function statusPoll(): Promise<void> {
-        try {
-          const { sessions } = await listWorkSessions(50);
-          const s = sessions.find((item) => item.id === sessionId);
-          if (s) {
-            const updated = sessionToRun(s);
-            runs = sortRunsByUpdatedTime(runs.map((r) => r.id === sessionId
-              ? mergeSessionUpdate(r, updated)
-              : r));
-            const key = s.status.toUpperCase();
-            if (key === 'RUNNING' || key === 'STOPPED' || key === 'FAILED' || key === 'START_FAILED') {
-              return;
-            }
-          }
-        } catch { /* ignore */ }
-        ctx.statusPollTimer = setTimeout(statusPoll, 3000);
-      }
-      ctx.statusPollTimer = setTimeout(statusPoll, 3000);
-    }
-
-    function sendInitialMessage(sessionId: string): void {
-      if (ctx.initialMessageSent || !initialMessage) return;
-      ctx.initialMessageSent = true;
-      const provider = (agent.provider || 'codex').trim().toLowerCase();
-      if (provider === 'claude' || provider === 'gemini' || provider === 'codex' || provider === 'opencode') {
-        void sendWorkSessionMessageStream(sessionId, provider, initialMessage, () => {}).catch(() => {});
-      }
-    }
-
-    // Fire RPC to create the session. When it returns with a sessionId we
-    // swap out the temp entry. No blind polling — only the RPC knows the
-    // exact sessionId, and matching on agent+timestamp races across
-    // concurrent calls.
-    void createAgentDefinitionSession({
-      agentId: agent.id,
-      title: initialMessage ? `${initialMessage} ${formatSessionTime(new Date())}` : `${agent.name} ${formatSessionTime(new Date())}`,
-      workspaceId: runWorkspaceMode === 'git' || runWorkspaceMode === 'file' ? runWorkspaceId : '',
-      driver: agent.driver || 'docker',
-      guestImage: agent.guestImage,
-      message: '',
-      provider: agent.provider,
-    }).then((sessionId) => {
-      if (ctx.resolved || !sessionId) return;
-      resolve();
-      // The session just created may still be PENDING in listWorkSessions;
-      // fetch it so we can update the temp entry and start status polling.
-      listWorkSessions(50).then(({ sessions }) => {
-        const real = sessions.find((s) => s.id === sessionId);
-        runs = sortRunsByUpdatedTime(runs.map((r) => r.id === tempId
-          ? real ? { ...pending, ...sessionToRun(real), id: sessionId, input: pending.input || sessionToRun(real).input } : { ...r, id: sessionId }
-          : r));
+      const tempWasSelected = selectedRunId === tempId || selectedConversationId === tempId || selectedContextKey === `manual:${tempId}`;
+      const tempRun = runs.find((item) => item.id === tempId) || pending;
+      const loadedRun = runs.find((item) => item.id === sessionId) || null;
+      const createdRun: ProductRun = {
+        ...tempRun,
+        ...(loadedRun || {}),
+        id: sessionId,
+        title: loadedRun?.title || tempRun.title,
+        agentId: loadedRun?.agentId || tempRun.agentId,
+        agent: loadedRun?.agent || tempRun.agent,
+        agentProvider: loadedRun?.agentProvider || tempRun.agentProvider,
+        input: tempRun.input || loadedRun?.input || '',
+      };
+      runs = sortRunsByUpdatedTime([
+        createdRun,
+        ...runs.filter((item) => item.id !== tempId && item.id !== sessionId),
+      ]);
+      if (tempWasSelected) {
+        selectedAgentId = agent.id;
         selectedRunId = sessionId;
         selectedConversationId = sessionId;
         conversationId = sessionId;
+        workbenchMode = 'chat';
+        activeMode = 'chat';
+        selectedTaskId = '';
+        taskFilter = '';
         selectedContextKey = `manual:${sessionId}`;
-        const fresh = runs.find((r) => r.id === sessionId);
-        if (fresh) {
-          startWatching(fresh);
-          startStatusFallbackPoll(sessionId);
-        }
-        message = `工作会话已创建：${sessionId}`;
-        messageTimer = setTimeout(() => { message = ''; }, 5000);
-        sendInitialMessage(sessionId);
-      }).catch(() => {});
-    }).catch(() => {
-      // RPC failed — nothing we can do without a sessionId.
-      resolve();
-    });
+        auxiliaryPanelKind = 'none';
+        sidePanelOpen = false;
+        startWatching(createdRun);
+      }
+      updateURL(true);
+      if (messageTimer) clearTimeout(messageTimer);
+      message = `新对话已创建：${sessionId}`;
+      messageTimer = setTimeout(() => { message = ''; }, 5000);
 
-    setTimeout(() => {
-      if (!ctx.resolved) { resolve(); }
-    }, 120_000);
+      const controller = new AbortController();
+      createdSessionWaiters.get(sessionId)?.abort();
+      createdSessionWaiters.set(sessionId, controller);
+      void initializeCreatedConversation(createdRun, agent, initialMessage, controller);
+    } catch (err) {
+      runs = runs.filter((item) => item.id !== tempId);
+      if (selectedRunId === tempId || selectedConversationId === tempId) {
+        const fallback = sortRunsByUpdatedTime(runs).find((item) => !item.automationId && (item.agentId === agent.id || runAgentGroupKey(item) === agent.id)) || null;
+        selectedRunId = fallback?.id || '';
+        selectedConversationId = fallback?.id || '';
+        conversationId = selectedConversationId;
+        selectedContextKey = fallback ? `manual:${fallback.id}` : 'overview';
+        if (fallback) {
+          startWatching(fallback);
+          void loadRunDetail(fallback);
+        }
+      }
+      error = `新建对话失败：${err instanceof Error ? err.message : String(err)}`;
+      updateURL(true);
+    } finally {
+      running = false;
+    }
+  }
+
+  async function waitForCreatedSessionRunning(createdRun: ProductRun, signal: AbortSignal): Promise<ProductRun | null> {
+    const sessionId = createdRun.id;
+    let fallbackRun = createdRun;
+    const deadline = Date.now() + 5 * 60_000;
+    let retryDelay = 250;
+    let lastError = '';
+    while (!signal.aborted && Date.now() < deadline) {
+      const cached = runs.find((item) => item.id === sessionId) || null;
+      const cachedStatus = cached?.rawStatus.toUpperCase() || '';
+      if (cached && cachedStatus === 'RUNNING') return cached;
+      if (cachedStatus === 'FAILED' || cachedStatus === 'START_FAILED' || cachedStatus === 'STOPPED') {
+        throw new Error(`会话状态为 ${cached?.status || cachedStatus}`);
+      }
+
+      let session: WorkSession | null = null;
+      try {
+        session = await getWorkSessionStatus(sessionId);
+        lastError = '';
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+      if (signal.aborted) return null;
+      if (session) {
+        const updated = sessionToRun(session);
+        const existing = runs.find((item) => item.id === sessionId) || fallbackRun;
+        const merged = mergeSessionUpdate(existing, updated);
+        fallbackRun = merged;
+        runs = sortRunsByUpdatedTime([merged, ...runs.filter((item) => item.id !== sessionId)]);
+        const status = session.status.toUpperCase();
+        if (status === 'RUNNING') return merged;
+        if (status === 'FAILED' || status === 'START_FAILED' || status === 'STOPPED') {
+          throw new Error(`会话状态为 ${merged.status || status}`);
+        }
+      }
+      await delay(retryDelay, signal);
+      retryDelay = Math.min(Math.round(retryDelay * 1.5), 3000);
+    }
+    if (signal.aborted) return null;
+    throw new Error(lastError ? `无法确认会话已就绪：${lastError}` : '等待会话启动超时');
+  }
+
+  async function initializeCreatedConversation(createdRun: ProductRun, agent: AgentDefinition, initialMessage: string, controller: AbortController): Promise<void> {
+    const sessionId = createdRun.id;
+    try {
+      const readyRun = await waitForCreatedSessionRunning(createdRun, controller.signal);
+      if (!readyRun || controller.signal.aborted || !initialMessage) return;
+      await sendPreparedMessage(
+        { ...readyRun, agentProvider: readyRun.agentProvider || agent.provider || 'codex' },
+        initialMessage,
+        [],
+        '新对话已创建，但初始消息未发送：',
+      );
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      error = initialMessage ? `新对话已创建，但初始消息未发送：${detail}` : `新对话状态异常：${detail}`;
+      runs = runs.map((item) => item.id === sessionId ? { ...item, errorSummary: item.errorSummary || detail } : item);
+    } finally {
+      if (createdSessionWaiters.get(sessionId) === controller) createdSessionWaiters.delete(sessionId);
+    }
   }
 
   function formatSessionTime(date: Date): string {
@@ -2303,8 +2383,238 @@
     return hasRunningAgentMessage(run);
   }
 
+  function isSendingMessageFor(run: ProductRun): boolean {
+    return activeMessageStreams.has(run.id) || stoppingMessageRunIds.has(run.id);
+  }
+
+  function isStoppingMessageFor(run: ProductRun): boolean {
+    return stoppingMessageRunIds.has(run.id);
+  }
+
+  function messageComposerHint(run: ProductRun): string {
+    if (isStoppingMessageFor(run)) return '正在停止当前回复…';
+    if (isSendingMessageFor(run)) return 'Agent 正在回复，可随时停止当前响应';
+    if (isReplyPending(run)) return '等待当前回复完成';
+    return messageInputHint(run);
+  }
+
   function canSendMessage(run: ProductRun): boolean {
     return run.type === 'work_session' && run.status === '运行中' && !isReplyPending(run);
+  }
+
+  function syncMessageAttachmentRun(runId: string): void {
+    if (runId === messageAttachmentRunId) return;
+    discardMessageAttachments(messageAttachmentRunId, messageAttachments);
+    messageAttachments = [];
+    messageAttachmentRunId = runId;
+    messageDragDepth = 0;
+    messageDragging = false;
+    if (messageFileInput) messageFileInput.value = '';
+  }
+
+  function discardMessageAttachments(runId: string, attachments: ComposerAttachment[]): void {
+    for (const attachment of attachments) {
+      attachment.controller?.abort();
+      if (runId && attachment.uploaded?.id) {
+        void deleteWorkSessionAttachment(runId, attachment.uploaded.id).catch(() => {});
+      }
+    }
+  }
+
+  function canAttachFiles(run: ProductRun): boolean {
+    return canSendMessage(run) && !isSendingMessageFor(run);
+  }
+
+  function hasUploadingAttachments(): boolean {
+    return messageAttachments.some((item) => item.status === 'uploading');
+  }
+
+  function hasAttachmentErrors(): boolean {
+    return messageAttachments.some((item) => item.status === 'error');
+  }
+
+  function composerCanSend(run: ProductRun): boolean {
+    if (!canSendMessage(run) || isSendingMessageFor(run)) return false;
+    if (messageAttachments.length > 0 && messageAttachmentRunId !== run.id) return false;
+    if (messageAttachments.some((item) => item.status !== 'uploaded')) return false;
+    return Boolean(messageText.trim()) || messageAttachments.length > 0;
+  }
+
+  function activeMessageComposerHint(run: ProductRun): string {
+    if (messageDragging) return '松开文件即可添加';
+    const uploading = messageAttachments.filter((item) => item.status === 'uploading').length;
+    if (uploading > 0) return `正在上传 ${uploading} 个附件…`;
+    const failed = messageAttachments.filter((item) => item.status === 'error').length;
+    if (failed > 0) return `${failed} 个附件上传失败`;
+    if (messageAttachments.length > 0 && !isSendingMessageFor(run)) return `${messageAttachments.length} 个附件已就绪`;
+    return messageComposerHint(run);
+  }
+
+  function newMessageAttachmentId(): string {
+    messageAttachmentSequence += 1;
+    return globalThis.crypto?.randomUUID?.() || `attachment-${Date.now()}-${messageAttachmentSequence}`;
+  }
+
+  function clipboardFileExtension(mimeType: string): string {
+    const known: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/gif': 'gif',
+      'image/webp': 'webp',
+      'application/pdf': 'pdf',
+      'application/json': 'json',
+      'text/plain': 'txt',
+    };
+    return known[mimeType.toLowerCase()] || 'bin';
+  }
+
+  function normalizeIncomingFile(file: File, index: number): File {
+    if (file.name.trim()) return file;
+    const name = `clipboard-${Date.now()}-${index + 1}.${clipboardFileExtension(file.type)}`;
+    return new File([file], name, { type: file.type, lastModified: file.lastModified || Date.now() });
+  }
+
+  function updateMessageAttachment(localId: string, patch: Partial<ComposerAttachment>): void {
+    messageAttachments = messageAttachments.map((item) => item.localId === localId ? { ...item, ...patch } : item);
+  }
+
+  async function uploadMessageAttachment(run: ProductRun, attachment: ComposerAttachment): Promise<void> {
+    if (messageAttachmentRunId !== run.id || !canAttachFiles(run)) return;
+    const controller = new AbortController();
+    updateMessageAttachment(attachment.localId, { status: 'uploading', error: '', controller, uploaded: null });
+    try {
+      const uploaded = await uploadWorkSessionAttachment(run.id, attachment.file, controller.signal);
+      if (controller.signal.aborted || messageAttachmentRunId !== run.id) {
+        void deleteWorkSessionAttachment(run.id, uploaded.id).catch(() => {});
+        return;
+      }
+      updateMessageAttachment(attachment.localId, { status: 'uploaded', error: '', controller: null, uploaded });
+    } catch (err) {
+      if (controller.signal.aborted || messageAttachmentRunId !== run.id) return;
+      updateMessageAttachment(attachment.localId, {
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        controller: null,
+        uploaded: null,
+      });
+    }
+  }
+
+  function queueMessageFiles(run: ProductRun, rawFiles: File[]): void {
+    if (!canAttachFiles(run) || rawFiles.length === 0) return;
+    syncMessageAttachmentRun(run.id);
+    const queued = rawFiles.map((file, index): ComposerAttachment => ({
+      localId: newMessageAttachmentId(),
+      file: normalizeIncomingFile(file, index),
+      status: 'uploading',
+      error: '',
+      controller: null,
+      uploaded: null,
+    }));
+    messageAttachments = [...messageAttachments, ...queued];
+    for (const attachment of queued) void uploadMessageAttachment(run, attachment);
+  }
+
+  function removeMessageAttachment(run: ProductRun, localId: string): void {
+    const attachment = messageAttachments.find((item) => item.localId === localId);
+    attachment?.controller?.abort();
+    messageAttachments = messageAttachments.filter((item) => item.localId !== localId);
+    if (attachment?.uploaded?.id) {
+      void deleteWorkSessionAttachment(run.id, attachment.uploaded.id).catch((err) => {
+        error = `附件已从消息移除，但服务器文件清理失败：${err instanceof Error ? err.message : String(err)}`;
+      });
+    }
+  }
+
+  function retryMessageAttachment(run: ProductRun, localId: string): void {
+    const attachment = messageAttachments.find((item) => item.localId === localId);
+    if (!attachment || attachment.status !== 'error') return;
+    void uploadMessageAttachment(run, attachment);
+  }
+
+  function openMessageFilePicker(run: ProductRun): void {
+    if (!canAttachFiles(run)) return;
+    messageFileInput?.click();
+  }
+
+  function handleMessageFileSelection(event: Event, run: ProductRun): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = Array.from(input.files || []);
+    input.value = '';
+    queueMessageFiles(run, files);
+  }
+
+  function handleMessagePaste(event: ClipboardEvent, run: ProductRun): void {
+    if (!canAttachFiles(run) || !event.clipboardData) return;
+    const itemFiles = Array.from(event.clipboardData.items)
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => Boolean(file));
+    const files = itemFiles.length > 0 ? itemFiles : Array.from(event.clipboardData.files);
+    if (files.length === 0) return;
+    event.preventDefault();
+    queueMessageFiles(run, files);
+  }
+
+  function dragContainsFiles(event: DragEvent): boolean {
+    return Array.from(event.dataTransfer?.types || []).includes('Files');
+  }
+
+  function handleMessageDragEnter(event: DragEvent, run: ProductRun): void {
+    if (!dragContainsFiles(event)) return;
+    event.preventDefault();
+    if (!canAttachFiles(run)) return;
+    messageDragDepth += 1;
+    messageDragging = true;
+  }
+
+  function handleMessageDragOver(event: DragEvent, run: ProductRun): void {
+    if (!dragContainsFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = canAttachFiles(run) ? 'copy' : 'none';
+  }
+
+  function handleMessageDragLeave(event: DragEvent): void {
+    if (!dragContainsFiles(event)) return;
+    event.preventDefault();
+    messageDragDepth = Math.max(0, messageDragDepth - 1);
+    if (messageDragDepth === 0) messageDragging = false;
+  }
+
+  function handleMessageDrop(event: DragEvent, run: ProductRun): void {
+    if (!dragContainsFiles(event)) return;
+    event.preventDefault();
+    messageDragDepth = 0;
+    messageDragging = false;
+    if (!canAttachFiles(run)) return;
+    queueMessageFiles(run, Array.from(event.dataTransfer?.files || []));
+  }
+
+  function messageAttachmentName(item: ComposerAttachment): string {
+    return item.uploaded?.name || item.file.name;
+  }
+
+  function formatAttachmentSize(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit += 1;
+    }
+    const digits = unit === 0 || value >= 10 ? 0 : 1;
+    return `${value.toFixed(digits)} ${units[unit]}`;
+  }
+
+  function uploadedMessageAttachments(): MessageAttachment[] {
+    return messageAttachments.flatMap((item) => item.uploaded ? [{
+      id: item.uploaded.id,
+      name: item.uploaded.name,
+      size: item.uploaded.size,
+      mimeType: item.uploaded.contentType,
+      path: item.uploaded.guestPath,
+    }] : []);
   }
 
   function displayStatus(run: ProductRun): string {
@@ -2477,29 +2787,46 @@
     return agentMessageContent(next, mergeCellContent(agentMessageContent(next, existing.content), agentMessageContent(next, next.content)));
   }
 
+  function mergeStepTranscript(existing = '', incoming = ''): string {
+    if (!incoming) return existing;
+    if (!existing) return incoming;
+    if (incoming.includes(existing)) return incoming;
+    if (existing.includes(incoming)) return existing;
+    return incoming.length >= existing.length ? incoming : existing;
+  }
+
+  function isStoppedMessageReason(reason = ''): boolean {
+    return ['cancelled', 'canceled', 'stopped', 'interrupted'].includes(reason.trim().toLowerCase());
+  }
+
   function cellMessage(cell: Awaited<ReturnType<typeof listWorkSessionCells>>[number]): ProductRun['messages'][number] {
     const role = cell.agent ? 'agent' : 'user';
+    const stopped = role === 'agent' && isStoppedMessageReason(cell.stopReason);
+    const parsedSource = parseAgentMessage(cell.source || '');
     return {
       id: cell.id,
       renderKey: cell.id,
       role,
       type: cell.type,
       agent: cell.agent,
-      source: cell.source,
-      content: role === 'agent' ? stripAgentResultPayload(cell.output || cell.stopReason || '') : cell.output || cell.stopReason || '',
+      source: parsedSource.text,
+      content: role === 'agent' ? stripAgentResultPayload(cell.output || (stopped ? '回复已停止' : cell.stopReason) || '') : cell.output || cell.stopReason || '',
+      thinking: role === 'agent' ? cell.stderr : '',
       at: cell.createdAt || cell.id,
       running: cell.running,
       success: cell.success,
       exitCode: cell.exitCode,
       stopReason: cell.stopReason,
       agentSessionId: cell.agentSessionId,
-      failed: Boolean(!cell.running && !cell.success),
+      attachments: role === 'user' ? parsedSource.attachments : undefined,
+      failed: Boolean(!cell.running && !cell.success && !stopped),
     };
   }
 
   function cellToMessages(cell: Awaited<ReturnType<typeof listWorkSessionCells>>[number]): ProductRun['messages'][] {
     const agent = cellMessage(cell);
-    if (agent.role !== 'agent' || !cell.source?.trim()) return [agent];
+    const parsedSource = parseAgentMessage(cell.source || '');
+    if (agent.role !== 'agent' || (!parsedSource.text.trim() && parsedSource.attachments.length === 0)) return [agent];
     // Agent cells carry the user's input in cell.source. Surface it as a
     // distinct user message so both input and output appear in the chat.
     const user: ProductRun['messages'][number] = {
@@ -2507,9 +2834,10 @@
       renderKey: `${cell.id}-input`,
       role: 'user',
       type: cell.type,
-      source: cell.source,
+      source: parsedSource.text,
       content: '',
       at: cell.createdAt || cell.id,
+      attachments: parsedSource.attachments,
     };
     return [user, agent];
   }
@@ -2540,6 +2868,7 @@
           ...next,
           renderKey: existing.renderKey || next.renderKey || next.id,
           content: mergeMessageContent(existing, next),
+          thinking: mergeStepTranscript(existing.thinking, next.thinking),
         };
         return updated;
       }
@@ -2551,6 +2880,7 @@
       ...next,
       renderKey: existing.renderKey || next.renderKey || next.id,
       content: mergeMessageContent(existing, next),
+      thinking: mergeStepTranscript(existing.thinking, next.thinking),
     };
     return updated;
   }
@@ -2563,12 +2893,15 @@
     return incoming;
   }
 
-  function appendPendingChunk(cellId: string, chunk: string): void {
+  function appendPendingChunk(cellId: string, chunk: string, isStderr = false): void {
     if (!cellId) return;
-    pendingCellChunks.set(cellId, `${pendingCellChunks.get(cellId) || ''}${chunk}`);
+    const pending = pendingCellChunks.get(cellId) || { content: '', thinking: '' };
+    pendingCellChunks.set(cellId, isStderr
+      ? { ...pending, thinking: `${pending.thinking}${chunk}` }
+      : { ...pending, content: `${pending.content}${chunk}` });
   }
 
-  function appendAgentChunk(runId: string, cellId: string, chunk: string): boolean {
+  function appendAgentChunk(runId: string, cellId: string, chunk: string, isStderr = false): boolean {
     let applied = false;
     runs = runs.map((item) => {
       if (item.id !== runId) return item;
@@ -2579,7 +2912,9 @@
       }
       if (index >= 0 && messages[index].role === 'agent') {
         applied = true;
-        messages[index] = { ...messages[index], content: stripAgentResultPayload(`${messages[index].content || ''}${chunk}`) };
+        messages[index] = isStderr
+          ? { ...messages[index], thinking: `${messages[index].thinking || ''}${chunk}` }
+          : { ...messages[index], content: stripAgentResultPayload(`${messages[index].content || ''}${chunk}`) };
       }
       return { ...item, messages };
     });
@@ -2692,7 +3027,8 @@
     pendingCellChunks.delete(message.id);
     return {
       ...message,
-      content: agentMessageContent(message, `${message.content || ''}${pending}`),
+      content: agentMessageContent(message, `${message.content || ''}${pending.content}`),
+      thinking: `${message.thinking || ''}${pending.thinking}`,
     };
   }
 
@@ -2836,6 +3172,7 @@
     if (message.running) {
       return '运行中';
     }
+    if (isStoppedMessageReason(message.stopReason)) return '已停止';
     const exitCode = message.exitCode ?? (message.success === false ? 1 : 0);
     return exitCode === 0 ? '完成' : `退出码 ${exitCode}`;
   }
@@ -2843,18 +3180,20 @@
   function messageStatusTone(message: ProductRun['messages'][number]): string {
     if (message.role === 'user') return 'succeeded';
     if (message.running) return 'running';
+    if (isStoppedMessageReason(message.stopReason)) return 'stopped';
     if (message.success === false || message.failed) return 'failed';
     return 'succeeded';
   }
 
   function messageTerminalText(message: ProductRun['messages'][number]): string {
-    if (message.role === 'user') return message.source || '-';
+    if (message.role === 'user') return message.source || (message.attachments?.length ? '' : '-');
     if (message.running && !message.content) return '回复中...';
     return agentMessageContent(message, message.content || '-');
   }
 
   function messageSummaryText(message: ProductRun['messages'][number]): string {
-    return agentMessageContent(message, message.content || message.source || '');
+    const attachmentNames = message.attachments?.map((item) => item.name).join(' ') || '';
+    return [agentMessageContent(message, message.content || message.source || ''), attachmentNames].filter(Boolean).join(' ');
   }
 
   function eventLevelTone(level: string): string {
@@ -3656,6 +3995,9 @@
               ? { ...item, events: [...item.events, { type: event.event.type, level: event.event.level, message: event.event.message, createdAt: event.event.createdAt }] }
               : item);
           } else if (event.type === 'cell') {
+            if (event.cell.agent && event.cell.running && activeMessageStreams.has(runId)) {
+              activeMessageCellIds.set(runId, event.cell.id);
+            }
             runs = runs.map((item) => {
               if (item.id !== runId) return item;
               let messages = item.messages;
@@ -3667,14 +4009,15 @@
               }
               return { ...item, messages };
             });
-            if (event.cell.agent && !event.cell.running) {
-              sendingMessage = false;
-            }
             void scrollMessagesToBottom();
           } else if (event.type === 'chunk') {
-            const applied = appendAgentChunk(runId, event.cellId, event.chunk);
+            // The direct send stream and the session watcher broadcast the same
+            // cell output. While a send stream owns this session, consume its
+            // chunks there and keep the watcher for cell snapshots/events.
+            if (activeMessageStreams.has(runId)) return;
+            const applied = appendAgentChunk(runId, event.cellId, event.chunk, event.isStderr);
             if (!applied) {
-              appendPendingChunk(event.cellId, event.chunk);
+              appendPendingChunk(event.cellId, event.chunk, event.isStderr);
             }
             void scrollMessagesToBottom();
           }
@@ -3699,9 +4042,75 @@
   }
 
   function stopSendingMessage(): void {
-    if (messageAbort) {
-      messageAbort.abort();
-      messageAbort = null;
+    for (const controller of activeMessageStreams.values()) controller.abort();
+    activeMessageStreams = new Map();
+  }
+
+  function markPendingMessageStopped(runId: string): void {
+    runs = runs.map((item) => {
+      if (item.id !== runId) return item;
+      const messages = [...item.messages];
+      let index = messages.length - 1;
+      while (index >= 0 && (messages[index].role !== 'agent' || !messages[index].running)) index -= 1;
+      if (index < 0) return item;
+      messages[index] = {
+        ...messages[index],
+        content: messages[index].content || '回复已停止',
+        running: false,
+        success: false,
+        failed: false,
+        exitCode: 1,
+        stopReason: 'cancelled',
+      };
+      return { ...item, messages };
+    });
+  }
+
+  async function waitForStoppedMessage(runId: string, cellId: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+      const cells = await listWorkSessionCells(runId).catch(() => []);
+      const currentCellId = activeMessageCellIds.get(runId) || cellId;
+      const target = currentCellId
+        ? cells.find((cell) => cell.id === currentCellId)
+        : [...cells].reverse().find((cell) => Boolean(cell.agent) && cell.running);
+      if (target && !target.running) {
+        runs = runs.map((item) => item.id === runId ? { ...item, messages: cells.flatMap(cellToMessages) } : item);
+        return true;
+      }
+      if (!target && !currentCellId && attempt >= 2) {
+        markPendingMessageStopped(runId);
+        return true;
+      }
+      await new Promise<void>((resolve) => window.setTimeout(resolve, Math.min(150 + attempt * 25, 450)));
+    }
+    return false;
+  }
+
+  async function stopCurrentMessage(run: ProductRun): Promise<void> {
+    const controller = activeMessageStreams.get(run.id);
+    if (!controller || isStoppingMessageFor(run)) return;
+    const cellId = activeMessageCellIds.get(run.id) || '';
+    stoppingMessageRunIds = new Set([...stoppingMessageRunIds, run.id]);
+    error = '';
+    controller.abort();
+    try {
+      const stopped = await waitForStoppedMessage(run.id, cellId);
+      if (!stopped && (selectedConversationId === run.id || selectedRunId === run.id)) {
+        await loadRunDetail(run);
+        if (runs.find((item) => item.id === run.id && isReplyPending(item))) {
+          error = '停止请求已发送，Agent 正在结束当前操作。';
+        }
+      }
+    } finally {
+      if (activeMessageStreams.get(run.id) === controller) {
+        const nextStreams = new Map(activeMessageStreams);
+        nextStreams.delete(run.id);
+        activeMessageStreams = nextStreams;
+      }
+      const nextStopping = new Set(stoppingMessageRunIds);
+      nextStopping.delete(run.id);
+      stoppingMessageRunIds = nextStopping;
+      activeMessageCellIds.delete(run.id);
     }
   }
 
@@ -3776,27 +4185,45 @@
   }
 
   async function sendMessage(run: ProductRun): Promise<void> {
-    if (!messageText.trim() || !canSendMessage(run)) return;
-    stopSendingMessage();
+    if (!composerCanSend(run)) return;
+    const sentText = messageText.trim();
+    const sentAttachments = uploadedMessageAttachments();
+    messageText = '';
+    messageAttachments = [];
+    if (messageFileInput) messageFileInput.value = '';
+    await sendPreparedMessage(run, sentText, sentAttachments);
+  }
+
+  async function sendPreparedMessage(run: ProductRun, sentText: string, sentAttachments: MessageAttachment[], errorPrefix = ''): Promise<void> {
+    if (!sentText.trim() && sentAttachments.length === 0) return;
+    if (activeMessageStreams.has(run.id)) {
+      error = `${errorPrefix}当前对话已有回复正在生成`;
+      return;
+    }
     const controller = new AbortController();
-    messageAbort = controller;
-    sendingMessage = true;
+    activeMessageStreams = new Map(activeMessageStreams).set(run.id, controller);
     error = '';
     try {
-      const sentText = messageText.trim();
-      const isFirstUserMessage = !run.messages.some((m) => m.role === 'user');
+      const agentMessage = composeAgentMessage(sentText, sentAttachments);
+      const visibleInput = sentText || `附件：${sentAttachments.map((item) => item.name).join('、')}`;
       const pendingMessageId = `pending-${Date.now()}`;
       const pendingRenderKey = pendingMessageId;
-      messageText = '';
-      runs = runs.map((item) => item.id === run.id
-        ? { ...item, title: isFirstUserMessage ? sentText : item.title, input: isFirstUserMessage ? sentText : item.input, messages: [...item.messages,
-            { renderKey: `user-${pendingRenderKey}`, role: 'user', source: sentText, content: '', at: new Date().toISOString() },
-            { id: pendingMessageId, renderKey: pendingRenderKey, role: 'agent', content: '', at: new Date().toISOString(), running: true, agent: run.agentProvider || 'codex', type: CellType.AGENT },
-          ] }
-        : item);
+      const currentRun = runs.find((item) => item.id === run.id) || run;
+      const isFirstUserMessage = !currentRun.messages.some((item) => item.role === 'user');
+      const optimisticRun: ProductRun = {
+        ...currentRun,
+        title: isFirstUserMessage ? visibleInput : currentRun.title,
+        input: isFirstUserMessage ? visibleInput : currentRun.input,
+        messages: [...currentRun.messages,
+          { renderKey: `user-${pendingRenderKey}`, role: 'user', source: sentText, content: '', attachments: sentAttachments, at: new Date().toISOString() },
+          { id: pendingMessageId, renderKey: pendingRenderKey, role: 'agent', content: '', at: new Date().toISOString(), running: true, agent: run.agentProvider || 'codex', type: CellType.AGENT },
+        ],
+      };
+      runs = sortRunsByUpdatedTime([optimisticRun, ...runs.filter((item) => item.id !== run.id)]);
       await scrollMessagesToBottom();
-      await sendWorkSessionMessageStream(run.id, run.agentProvider || 'codex', sentText, (event) => {
+      await sendWorkSessionMessageStream(run.id, run.agentProvider || 'codex', agentMessage, (event) => {
         if (event.type === 'started' && event.runId) {
+          activeMessageCellIds.set(run.id, event.runId);
           runs = runs.map((item) => {
             if (item.id !== run.id) return item;
             const pending = item.messages.find((message) => message.id === pendingMessageId);
@@ -3815,11 +4242,12 @@
             };
           });
         } else if (event.type === 'chunk' && event.chunk) {
-          const applied = appendAgentChunk(run.id, event.runId, event.chunk);
+          const applied = appendAgentChunk(run.id, event.runId, event.chunk, event.isStderr);
           if (applied) {
             void scrollMessagesToBottom();
           }
         } else if (event.type === 'completed' && event.run) {
+          activeMessageCellIds.delete(run.id);
           runs = runs.map((item) => item.id === run.id
             ? {
               ...item,
@@ -3828,14 +4256,14 @@
                 renderKey: pendingRenderKey,
                 role: 'agent',
                 agent: event.run?.agent || run.agentProvider || 'codex',
-                content: event.run?.output || event.run?.stopReason || '',
+                content: event.run?.output || (isStoppedMessageReason(event.run?.stopReason) ? '回复已停止' : event.run?.stopReason) || '',
                 at: event.run?.createdAt || new Date().toISOString(),
                 running: event.run?.running,
                 success: event.run?.success,
                 exitCode: event.run?.exitCode,
                 stopReason: event.run?.stopReason,
                 agentSessionId: event.run?.agentSessionId,
-                failed: Boolean(!event.run?.running && !event.run?.success),
+                failed: Boolean(!event.run?.running && !event.run?.success && !isStoppedMessageReason(event.run?.stopReason)),
                 type: CellType.AGENT,
               }),
             }
@@ -3845,14 +4273,17 @@
       await scrollMessagesToBottom();
     } catch (err) {
       if (!controller.signal.aborted) {
-        error = err instanceof Error ? err.message : String(err);
-        await loadRunDetail(run);
+        const sendError = `${errorPrefix}${err instanceof Error ? err.message : String(err)}`;
+        if (selectedConversationId === run.id || selectedRunId === run.id) await loadRunDetail(run);
+        error = sendError;
       }
     } finally {
-      if (messageAbort === controller) {
-        messageAbort = null;
-        sendingMessage = false;
+      if (activeMessageStreams.get(run.id) === controller) {
+        const nextStreams = new Map(activeMessageStreams);
+        nextStreams.delete(run.id);
+        activeMessageStreams = nextStreams;
       }
+      if (!stoppingMessageRunIds.has(run.id)) activeMessageCellIds.delete(run.id);
     }
   }
 
@@ -3860,8 +4291,11 @@
     if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) {
       return;
     }
+    if (messageComposing || event.isComposing || event.keyCode === 229) {
+      return;
+    }
     event.preventDefault();
-    if (!messageText.trim() || !canSendMessage(run)) {
+    if (!composerCanSend(run)) {
       return;
     }
     void sendMessage(run);
@@ -3948,24 +4382,28 @@
               <p>{selectedAgentObservation.description || selectedAgentObservation.status}</p>
             </div>
             <div class="summary-chips" aria-label="智能体运行汇总">
-              <span>运行中 <b>{selectedAgentObservation.runningCount}</b></span>
-              <span class="sep">·</span>
-              <span>累计 <b>{selectedAgentObservation.totalCount}</b></span>
-              <span class="sep">·</span>
-              <span>今日 <b>{agentTodayRunCount(selectedAgentObservation)}</b></span>
-              <span class="sep">·</span>
-              <span>失败 <b>{selectedAgentObservation.failedCount}</b></span>
-              <span class="sep">·</span>
-              <span>自动化任务 <b>{selectedAgentObservation.taskCount}</b></span>
-              <span class="sep">·</span>
-              <span>最近 <b>{formatTime(selectedAgentObservation.latestAt)}</b></span>
-              <button disabled={selectedAgentObservation.deleted || !selectedAgentObservation.agentId} on:click={() => goAgentDetail(selectedAgentObservation)}>查看详情</button>
-              <button class="primary" disabled={selectedAgentObservation.deleted || !selectedAgentObservation.agentId} on:click={() => goAgentManualRun(selectedAgentObservation)}>运行</button>
+              <div class="summary-metrics">
+                <span>运行中 <b>{selectedAgentObservation.runningCount}</b></span>
+                <span class="sep">·</span>
+                <span>累计 <b>{selectedAgentObservation.totalCount}</b></span>
+                <span class="sep">·</span>
+                <span>今日 <b>{agentTodayRunCount(selectedAgentObservation)}</b></span>
+                <span class="sep">·</span>
+                <span>失败 <b>{selectedAgentObservation.failedCount}</b></span>
+                <span class="sep">·</span>
+                <span>自动化任务 <b>{selectedAgentObservation.taskCount}</b></span>
+                <span class="sep">·</span>
+                <span>最近 <b>{formatTime(selectedAgentObservation.latestAt)}</b></span>
+              </div>
+              <div class="summary-actions">
+                <button disabled={selectedAgentObservation.deleted || !selectedAgentObservation.agentId} on:click={() => goAgentDetail(selectedAgentObservation)}>查看详情</button>
+                <button class="primary" disabled={running || !canCreateAgentConversation(selectedAgentObservation)} on:click={() => goAgentManualRun(selectedAgentObservation)}>新建对话</button>
+              </div>
             </div>
           </section>
 
           <div class="detail-tabs mode-tabs workbench-mode-tabs" role="tablist" aria-label="工作区模式">
-            <button type="button" role="tab" aria-selected={workbenchMode === 'chat'} class:active={workbenchMode === 'chat'} disabled={recentManualConversationRuns.length === 0 && !selectedChatRun} on:click={() => setWorkbenchMode('chat')}>对话</button>
+            <button type="button" role="tab" aria-selected={workbenchMode === 'chat'} class:active={workbenchMode === 'chat'} on:click={() => setWorkbenchMode('chat')}>对话</button>
             <button type="button" role="tab" aria-selected={workbenchMode === 'tasks'} class:active={workbenchMode === 'tasks'} on:click={() => setWorkbenchMode('tasks')}>任务执行</button>
             <button type="button" role="tab" aria-selected={workbenchMode === 'timeline'} class:active={workbenchMode === 'timeline'} on:click={() => setWorkbenchMode('timeline')}>活动记录</button>
           </div>
@@ -4006,16 +4444,80 @@
                                   <button class="message-cell-id" type="button" title={message.id} on:click={(event) => copyText(message.id || '', event)}>#{shortRunId(message.id)}</button>
                                 {/if}
                               </div>
-                              <pre class="message-source">{messageTerminalText(message) || message.source || '-'}</pre>
+                              {#if message.role === 'agent' && message.thinking?.trim()}
+                                <AgentSteps transcript={message.thinking} running={Boolean(message.running)} />
+                              {/if}
+                              {#if message.role === 'user' && message.attachments?.length}
+                                <div class="message-attachment-list" aria-label="消息附件">
+                                  {#each message.attachments as attachment (attachment.id || attachment.path)}
+                                    <div class="message-attachment" title={attachment.path}>
+                                      <AntIcon definition={FileOutlined} />
+                                      <span>{attachment.name}</span>
+                                      <small>{formatAttachmentSize(attachment.size)}</small>
+                                    </div>
+                                  {/each}
+                                </div>
+                              {/if}
+                              {#if message.role === 'agent'}
+                                <MarkdownContent content={messageTerminalText(message) || message.source || '-'} />
+                              {:else if messageTerminalText(message) || message.source}
+                                <pre class="message-source">{messageTerminalText(message) || message.source}</pre>
+                              {/if}
                             </article>
                           {/each}
                         {/if}
                       </div>
-                      <div class="run-message-composer" class:disabled={!canSendMessage(selectedChatRun) || sendingMessage}>
-                        <textarea bind:value={messageText} disabled={!canSendMessage(selectedChatRun) || sendingMessage} on:keydown={(event) => handleMessageKeydown(event, selectedChatRun)} placeholder={isReplyPending(selectedChatRun) ? '等待当前回复完成' : messageInputHint(selectedChatRun)}></textarea>
+                      <div
+                        class="run-message-composer"
+                        role="group"
+                        aria-label="消息输入"
+                        class:disabled={!canSendMessage(selectedChatRun) || isSendingMessageFor(selectedChatRun)}
+                        class:dragging={messageDragging}
+                        on:dragenter={(event) => handleMessageDragEnter(event, selectedChatRun)}
+                        on:dragover={(event) => handleMessageDragOver(event, selectedChatRun)}
+                        on:dragleave={handleMessageDragLeave}
+                        on:drop={(event) => handleMessageDrop(event, selectedChatRun)}
+                      >
+                        {#if messageAttachments.length > 0}
+                          <div class="composer-attachment-list" aria-label="待发送附件">
+                            {#each messageAttachments as attachment (attachment.localId)}
+                              <div class:failed={attachment.status === 'error'} class:uploading={attachment.status === 'uploading'} class="composer-attachment" title={attachment.error || messageAttachmentName(attachment)}>
+                                <AntIcon definition={FileOutlined} />
+                                <span class="composer-attachment-name">{messageAttachmentName(attachment)}</span>
+                                <small>{formatAttachmentSize(attachment.uploaded?.size ?? attachment.file.size)}</small>
+                                <span class="composer-attachment-state">{attachment.status === 'uploading' ? '上传中' : attachment.status === 'error' ? '失败' : '已就绪'}</span>
+                                {#if attachment.status === 'error'}
+                                  <button type="button" title="重新上传" aria-label={`重新上传 ${messageAttachmentName(attachment)}`} on:click={() => retryMessageAttachment(selectedChatRun, attachment.localId)}><AntIcon definition={ReloadOutlined} /></button>
+                                {/if}
+                                <button type="button" title="移除附件" aria-label={`移除 ${messageAttachmentName(attachment)}`} on:click={() => removeMessageAttachment(selectedChatRun, attachment.localId)}><AntIcon definition={CloseOutlined} /></button>
+                              </div>
+                            {/each}
+                          </div>
+                        {/if}
+                        <textarea
+                          bind:value={messageText}
+                          disabled={!canSendMessage(selectedChatRun) || isSendingMessageFor(selectedChatRun)}
+                          on:compositionstart={() => { messageComposing = true; }}
+                          on:compositionend={() => { messageComposing = false; }}
+                          on:blur={() => { messageComposing = false; }}
+                          on:keydown={(event) => handleMessageKeydown(event, selectedChatRun)}
+                          on:paste={(event) => handleMessagePaste(event, selectedChatRun)}
+                          placeholder={messageComposerHint(selectedChatRun)}
+                        ></textarea>
                         <div class="run-input-actions">
-                          <span class:waiting={isReplyPending(selectedChatRun)}>{isReplyPending(selectedChatRun) ? '等待当前回复完成' : messageInputHint(selectedChatRun)}</span>
-                          <button class="run-send-button" disabled={!messageText.trim() || !canSendMessage(selectedChatRun) || sendingMessage} on:click={() => sendMessage(selectedChatRun)}>{sendingMessage ? '发送中' : '发送'}</button>
+                          <div class="run-input-tools">
+                            <input bind:this={messageFileInput} class="run-file-input" type="file" multiple disabled={!canAttachFiles(selectedChatRun)} on:change={(event) => handleMessageFileSelection(event, selectedChatRun)}>
+                            <button type="button" class="run-attach-button" disabled={!canAttachFiles(selectedChatRun)} title="添加附件（也可拖拽或粘贴文件）" aria-label="添加附件" on:click={() => openMessageFilePicker(selectedChatRun)}><AntIcon definition={PaperClipOutlined} /></button>
+                            <span class="run-input-hint" class:waiting={isReplyPending(selectedChatRun) || isSendingMessageFor(selectedChatRun) || hasUploadingAttachments()} class:failed={hasAttachmentErrors()}>{activeMessageComposerHint(selectedChatRun)}</span>
+                          </div>
+                          <button
+                            type="button"
+                            class="run-send-button"
+                            class:stop={isSendingMessageFor(selectedChatRun)}
+                            disabled={isSendingMessageFor(selectedChatRun) ? isStoppingMessageFor(selectedChatRun) : !composerCanSend(selectedChatRun)}
+                            aria-label={isSendingMessageFor(selectedChatRun) ? '停止当前回复' : '发送消息'}
+                            on:click={() => isSendingMessageFor(selectedChatRun) ? stopCurrentMessage(selectedChatRun) : sendMessage(selectedChatRun)}
+                          >{isStoppingMessageFor(selectedChatRun) ? '停止中' : isSendingMessageFor(selectedChatRun) ? '停止' : '发送'}</button>
                         </div>
                       </div>
                     </div>
@@ -4024,8 +4526,8 @@
                   <div class="empty-state compact-page-empty">
                     <div class="empty-state-icon"><AntIcon definition={InboxOutlined} /></div>
                     <h3>暂无可继续的手动对话</h3>
-                    <p>选择左侧的手动对话，或从智能体页发起新的运行。</p>
-                    <div class="empty-state-actions"><button class="primary" disabled={selectedAgentObservation.deleted || !selectedAgentObservation.agentId} on:click={() => goAgentManualRun(selectedAgentObservation)}>运行</button></div>
+                    <p>从对话列表中选择已有对话，或为当前智能体新建一个对话。</p>
+                    <div class="empty-state-actions"><button class="primary" disabled={running || !canCreateAgentConversation(selectedAgentObservation)} on:click={() => goAgentManualRun(selectedAgentObservation)}>新建对话</button></div>
                   </div>
                 {/if}
               {:else if workbenchMode === 'tasks'}
@@ -4307,6 +4809,7 @@
                     <h3>最近对话</h3>
                     <p>{recentManualConversationRuns.length} 个手动对话</p>
                   </div>
+                  <button type="button" class="new-conversation-button" disabled={running || !canCreateAgentConversation(selectedAgentObservation)} on:click={() => goAgentManualRun(selectedAgentObservation)}><AntIcon definition={PlusOutlined} />新建对话</button>
                 </div>
                 {#if recentManualConversationRuns.length === 0}
                   <div class="empty compact-empty">暂无手动对话。</div>
@@ -4469,13 +4972,13 @@
 </section>
 
 {#if runAgent}
-  <div class="drawer-mask" role="button" tabindex="0" aria-label="关闭智能体运行抽屉" on:click={closeRun} on:keydown={closeRunFromKey}></div>
+  <div class="drawer-mask" role="button" tabindex="0" aria-label="关闭新建对话抽屉" on:click={closeRun} on:keydown={closeRunFromKey}></div>
   <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="agent-run-title">
     <div class="drawer-head">
-      <h2 id="agent-run-title">智能体运行</h2>
+      <h2 id="agent-run-title">新建对话</h2>
       <div class="toolbar">
         <button on:click={closeRun} disabled={running}>取消</button>
-        <button class="primary" on:click={runSelectedAgent} disabled={running || (runWorkspaceMode !== 'empty' && !runWorkspaceId)}>{running ? '运行中...' : '运行'}</button>
+        <button class="primary" on:click={runSelectedAgent} disabled={running || (runWorkspaceMode !== 'empty' && !runWorkspaceId)}>{running ? '创建中...' : '创建对话'}</button>
       </div>
     </div>
     <div class="drawer-body drawer-form agent-run-form">

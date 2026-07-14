@@ -13,7 +13,14 @@
     type AgentDefinition,
     type AgentDefinitionInput,
   } from '../api/agents';
-  import { listCapabilitySets, listWorkspacePresets, type CapabilitySet, type WorkspacePreset } from '../api/config';
+  import {
+    listCapabilitySets,
+    listLLMProviderConfigs,
+    listWorkspacePresets,
+    type CapabilitySet,
+    type LLMProviderConfig,
+    type WorkspacePreset,
+  } from '../api/config';
   import { appPath } from '../paths';
   import { formatBeijingTime } from '../time';
   import { defaultGuestImage } from '../model/runtime';
@@ -22,6 +29,10 @@
   type WorkSource = 'empty' | 'file' | 'git';
   type AgentDraft = AgentDefinition & {
     workSource: WorkSource;
+  };
+  type AgentModelOption = {
+    value: string;
+    label: string;
   };
 
   let agents: AgentDraft[] = [];
@@ -41,6 +52,7 @@
   let running = false;
   let workspaces: WorkspacePreset[] = [];
   let capsets: CapabilitySet[] = [];
+  let llmProviders: LLMProviderConfig[] = [];
   let loading = true;
   let saving = false;
   let capabilityStatus = '由全局配置默认注入';
@@ -60,6 +72,7 @@
   $: if (selectedAgent && !agents.some((agent) => agent.id === selectedAgent?.id)) {
     selectedAgent = filteredAgents[0] ?? null;
   }
+  $: agentModelOptions = editDraft ? modelOptionsForAgentProvider(editDraft.provider) : [];
 
   onMount(() => {
     void load();
@@ -142,6 +155,13 @@
         capsets = await listCapabilitySets();
       } catch {
         capsets = [];
+      }
+      // An older daemon may not expose model management yet. Keep this page
+      // usable and populate model suggestions once the new RPC is available.
+      try {
+        llmProviders = await listLLMProviderConfigs();
+      } catch {
+        llmProviders = [];
       }
       capabilityStatus = '由全局配置默认注入';
       capabilityStatusClass = 'amber';
@@ -440,6 +460,39 @@
     const pad = (value: number) => String(value).padStart(2, '0');
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
   }
+
+  function modelOptionsForAgentProvider(agentProvider: string): AgentModelOption[] {
+    const normalizedProvider = agentProvider.trim().toLowerCase();
+    if (normalizedProvider === 'gemini') return [];
+    const eligibleProviders = llmProviders
+      .filter((provider) => provider.enabled)
+      .filter((provider) => {
+        if (normalizedProvider === 'codex') return provider.providerType === 'openai';
+        if (normalizedProvider === 'claude') return provider.providerType === 'anthropic';
+        return normalizedProvider === 'opencode';
+      })
+      .sort((left, right) => left.weight - right.weight || left.name.localeCompare(right.name));
+    const seen = new Set<string>();
+    const options: AgentModelOption[] = [];
+    for (const provider of eligibleProviders) {
+      const models = [...provider.models]
+        .filter((model) => model.enabled)
+        .sort((left, right) => Number(right.defaultModel) - Number(left.defaultModel) || left.weight - right.weight || left.name.localeCompare(right.name));
+      for (const model of models) {
+        const modelID = model.modelId.trim();
+        if (!modelID) continue;
+        const value = normalizedProvider === 'opencode' ? `${provider.providerId}/${modelID}` : modelID;
+        if (seen.has(value)) continue;
+        seen.add(value);
+        const modelName = model.name.trim() || modelID;
+        options.push({
+          value,
+          label: `${modelName} · ${provider.name || provider.providerId}${model.defaultModel ? '（默认）' : ''}`,
+        });
+      }
+    }
+    return options;
+  }
 </script>
 
 {#if error}
@@ -602,6 +655,20 @@
             <option value="gemini">gemini</option>
             <option value="opencode">opencode</option>
           </select>
+        </label>
+        <label class="form-item">
+          <span>模型</span>
+          <input
+            bind:value={editDraft.model}
+            list="agent-model-options"
+            placeholder={editDraft.provider === 'opencode' ? 'provider/model' : '留空则使用默认模型'}
+          >
+          <datalist id="agent-model-options">
+            {#each agentModelOptions as option}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </datalist>
+          <small class="form-muted">{agentModelOptions.length > 0 ? `可选 ${agentModelOptions.length} 个已配置模型，也可手动输入。` : '可手动输入模型 ID；留空使用 Provider 默认模型。'}</small>
         </label>
         <label class="form-item">
           <span>运行驱动</span>

@@ -1,6 +1,7 @@
 import type { AutomationRun } from '../api/loaders';
 import type { CellType } from '@chaitin-ai/agent-compose-client/agentcompose/v1/agentcompose_pb.js';
 import type { WorkSession } from '../api/sessions';
+import type { MessageAttachment } from './messageAttachments';
 
 export type ProductRun = {
   id: string;
@@ -33,6 +34,7 @@ export type ProductRun = {
     agent?: string;
     source?: string;
     content: string;
+    thinking?: string;
     at: string;
     running?: boolean;
     streamingComplete?: boolean;
@@ -41,6 +43,7 @@ export type ProductRun = {
     exitCode?: number;
     stopReason?: string;
     agentSessionId?: string;
+    attachments?: MessageAttachment[];
   }>;
   events: Array<{ type: string; level: string; message: string; createdAt: string }>;
   artifacts: Array<{ name: string; mimeType: string; size: string; source: string }>;

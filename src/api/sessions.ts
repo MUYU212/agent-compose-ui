@@ -1,4 +1,6 @@
 import { agentClient, kernelClient, llmClient, sessionClient } from './client';
+import { apiFetch, apiFetchJson } from './http';
+import { parseAgentMessage } from '../model/messageAttachments';
 import { CellType, SendAgentMessageStreamEventType, WatchSessionEventType } from '@chaitin-ai/agent-compose-client/agentcompose/v1/agentcompose_pb.js';
 
 export type WorkSession = {
@@ -25,6 +27,7 @@ export type WorkSessionCell = {
   id: string;
   source: string;
   output: string;
+  stderr: string;
   type: CellType;
   exitCode: number;
   success: boolean;
@@ -41,6 +44,28 @@ export type WorkSessionEvent = {
   level: string;
   message: string;
   createdAt: string;
+};
+
+export type WorkSessionAttachment = {
+  id: string;
+  name: string;
+  size: number;
+  contentType: string;
+  sha256: string;
+  relativePath: string;
+  guestPath: string;
+};
+
+type WorkSessionAttachmentResponse = {
+  attachment: {
+    id: string;
+    name: string;
+    size: number;
+    content_type: string;
+    sha256: string;
+    relative_path: string;
+    guest_path: string;
+  };
 };
 
 export type CreateWorkSessionInput = {
@@ -119,6 +144,7 @@ export async function listWorkSessionCells(id: string): Promise<WorkSessionCell[
     id: item.id,
     source: item.source,
     output: item.output,
+    stderr: item.stderr,
     type: item.type,
     exitCode: item.exitCode,
     success: item.success,
@@ -136,9 +162,43 @@ export async function listWorkSessionEvents(id: string): Promise<WorkSessionEven
     id: item.id,
     type: item.type,
     level: item.level,
-    message: item.message,
+    message: visibleSessionEventMessage(item.type, item.message),
     createdAt: item.createdAt,
   }));
+}
+
+function visibleSessionEventMessage(type: string, message: string): string {
+  if (type !== 'agent.user') return message;
+  const parsed = parseAgentMessage(message);
+  if (parsed.attachments.length === 0) return message;
+  const attachmentSummary = `附件：${parsed.attachments.map((item) => item.name).join('、')}`;
+  return [parsed.text.trim(), attachmentSummary].filter(Boolean).join('\n');
+}
+
+export async function uploadWorkSessionAttachment(id: string, file: File, signal?: AbortSignal): Promise<WorkSessionAttachment> {
+  const formData = new FormData();
+  formData.set('file', file, file.name);
+  const response = await apiFetchJson<WorkSessionAttachmentResponse>(
+    `/api/agent-compose/sessions/${encodeURIComponent(id)}/attachments`,
+    { method: 'POST', body: formData, signal },
+  );
+  const item = response.attachment;
+  return {
+    id: item.id,
+    name: item.name,
+    size: item.size,
+    contentType: item.content_type,
+    sha256: item.sha256,
+    relativePath: item.relative_path,
+    guestPath: item.guest_path,
+  };
+}
+
+export async function deleteWorkSessionAttachment(id: string, attachmentId: string, signal?: AbortSignal): Promise<void> {
+  await apiFetch(
+    `/api/agent-compose/sessions/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachmentId)}`,
+    { method: 'DELETE', signal },
+  );
 }
 
 export async function sendWorkSessionMessage(id: string, agent: string, message: string): Promise<void> {
@@ -208,6 +268,7 @@ export async function executeWorkSessionCell(id: string, source: string, type: C
     id: response.cell.id,
     source: response.cell.source,
     output: response.cell.output,
+    stderr: response.cell.stderr,
     type: response.cell.type,
     exitCode: response.cell.exitCode,
     success: response.cell.success,
@@ -236,6 +297,7 @@ export async function executeWorkSessionCellStream(
         id: event.cell.id,
         source: event.cell.source,
         output: event.cell.output,
+        stderr: event.cell.stderr,
         type: event.cell.type,
         exitCode: event.cell.exitCode,
         success: event.cell.success,
@@ -270,7 +332,7 @@ export async function watchWorkSession(
           id: event.event.id,
           type: event.event.type,
           level: event.event.level,
-          message: event.event.message,
+          message: visibleSessionEventMessage(event.event.type, event.event.message),
           createdAt: event.event.createdAt,
         },
       });
@@ -281,6 +343,7 @@ export async function watchWorkSession(
           id: event.cell.id,
           source: event.cell.source,
           output: event.cell.output,
+          stderr: event.cell.stderr,
           type: event.cell.type,
           exitCode: event.cell.exitCode,
           success: event.cell.success,

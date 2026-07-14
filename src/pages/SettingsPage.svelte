@@ -3,6 +3,7 @@
 
   import {
     createWorkspacePreset,
+    deleteLLMProviderConfig,
     deleteWebhookSource,
     deleteWorkspacePreset,
     getCapabilityCatalog,
@@ -10,16 +11,21 @@
     getCapabilityStatus,
     listCapabilitySets,
     listEnvItems,
+    listLLMProviderConfigs,
     listWebhookSources,
     listWorkspaceFiles,
     listWorkspacePresets,
     saveWebhookSource,
+    saveLLMProviderConfig,
+    testLLMProviderConfig,
     updateCapabilityGatewayConfig,
     updateEnvItems,
     updateWorkspacePreset,
     uploadWorkspaceArchive,
     type CapabilityMethodInfo,
     type EnvItem,
+    type LLMProviderConfig,
+    type LLMProviderModelConfig,
     type WebhookSource,
     type WorkspaceFileEntry,
     type WorkspacePreset,
@@ -45,6 +51,28 @@
   let gatewayToken = ''; // write-only; blank clears the existing token
   let gatewayTokenSet = false;
   let gatewaySaving = false;
+  let llmProviders: LLMProviderConfig[] = [];
+  let llmDraft: LLMProviderConfig | null = null;
+  let llmCreating = false;
+  let llmLoading = false;
+  let llmSaving = false;
+  let llmDeleting = false;
+  let llmApiKey = '';
+  let llmClearApiKey = false;
+  let llmAdvancedOpen = false;
+  let llmError = '';
+  type LLMProviderTestState = {
+    state: 'ok' | 'error';
+    message: string;
+    latencyMs: number;
+    model: string;
+    fingerprint: string;
+  };
+  let llmTestResults: Record<string, LLMProviderTestState> = {};
+  let llmTestingProviderId = '';
+  $: llmDraftTestResult = llmDraft
+    ? matchingLLMTestResult(llmDraft, llmTestResults, llmDraft, llmApiKey, llmClearApiKey)
+    : undefined;
 
   type CapabilitySetView = {
     id: string;
@@ -59,9 +87,10 @@
   const runtimeImage = defaultGuestImage;
   let authStatus: AuthStatus | null = null;
 
-  type SettingsSection = 'workspace' | 'env' | 'runtime' | 'auth' | 'gateway' | 'webhook';
+  type SettingsSection = 'workspace' | 'env' | 'runtime' | 'auth' | 'gateway' | 'webhook' | 'models';
   const settingsSections: Array<{ key: SettingsSection; label: string }> = [
     { key: 'gateway', label: '能力接入网关' },
+    { key: 'models', label: '模型管理' },
     { key: 'webhook', label: 'Webhook 配置' },
     { key: 'runtime', label: '运行环境' },
     { key: 'workspace', label: '智能体工作文件' },
@@ -159,6 +188,7 @@
   onMount(() => {
     syncFromURL();
     void load();
+    void loadLLMProviders();
     void loadAuthStatus();
     window.addEventListener('popstate', syncFromURL);
     return () => {
@@ -186,6 +216,382 @@
       await refreshGatewayStatus();
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function cloneLLMProvider(provider: LLMProviderConfig): LLMProviderConfig {
+    return { ...provider, models: provider.models.map((model) => ({ ...model })) };
+  }
+
+  function createProviderID(): string {
+    return `provider-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  }
+
+  function emptyLLMProvider(): LLMProviderConfig {
+    return {
+      providerId: createProviderID(),
+      name: '',
+      providerType: 'openai',
+      defaultWireApi: 'responses',
+      baseUrl: '',
+      apiKeySet: false,
+      authHeader: 'Authorization',
+      authScheme: 'Bearer',
+      headersJson: '{}',
+      useGenericResponsesTextParts: false,
+      weight: 10,
+      enabled: true,
+      scope: 'system',
+      editable: true,
+      activeFacadeTokenCount: 0,
+      models: [createEmptyLLMModel('openai', true)],
+      createdAt: '',
+      updatedAt: '',
+    };
+  }
+
+  function createEmptyLLMModel(providerType: string, defaultModel: boolean): LLMProviderModelConfig {
+    return {
+      modelId: '',
+      name: '',
+      description: '',
+      defaultModel,
+      enabled: true,
+      scope: 'system',
+      wireApi: providerType === 'anthropic' ? 'messages' : 'responses',
+      weight: 10,
+    };
+  }
+
+  async function loadLLMProviders(preferredProviderId = ''): Promise<void> {
+    llmLoading = true;
+    llmError = '';
+    try {
+      llmProviders = await listLLMProviderConfigs();
+      if (!llmCreating) {
+        const selectedID = preferredProviderId || llmDraft?.providerId || '';
+        const selected = llmProviders.find((provider) => provider.providerId === selectedID) ?? llmProviders[0];
+        llmDraft = selected ? cloneLLMProvider(selected) : null;
+        llmApiKey = '';
+        llmClearApiKey = false;
+        llmAdvancedOpen = false;
+      }
+    } catch (err) {
+      llmError = err instanceof Error ? err.message : String(err);
+    } finally {
+      llmLoading = false;
+    }
+  }
+
+  function selectLLMProvider(provider: LLMProviderConfig): void {
+    if (llmSaving || llmDeleting) return;
+    llmDraft = cloneLLMProvider(provider);
+    llmCreating = false;
+    llmApiKey = '';
+    llmClearApiKey = false;
+    llmAdvancedOpen = false;
+    llmError = '';
+  }
+
+  function openCreateLLMProvider(): void {
+    if (llmSaving || llmDeleting) return;
+    llmDraft = emptyLLMProvider();
+    llmCreating = true;
+    llmApiKey = '';
+    llmClearApiKey = false;
+    llmAdvancedOpen = false;
+    llmError = '';
+  }
+
+  function cancelCreateLLMProvider(): void {
+    llmCreating = false;
+    const fallback = llmProviders[0];
+    llmDraft = fallback ? cloneLLMProvider(fallback) : null;
+    llmApiKey = '';
+    llmClearApiKey = false;
+    llmError = '';
+  }
+
+  function providerScopeLabel(scope: string): string {
+    return scope === 'env_default' ? '环境变量' : scope === 'system' ? '系统配置' : scope;
+  }
+
+  function secretMarker(value: string): string {
+    let hash = 2166136261;
+    for (let index = 0; index < value.length; index += 1) {
+      hash ^= value.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return value ? `${value.length}:${(hash >>> 0).toString(36)}` : '';
+  }
+
+  function llmTestFingerprint(provider: LLMProviderConfig, apiKey: string, clearApiKey: boolean): string {
+    return JSON.stringify({
+      type: provider.providerType,
+      baseUrl: provider.baseUrl.trim(),
+      defaultWireApi: provider.defaultWireApi,
+      authHeader: provider.authHeader.trim(),
+      authScheme: provider.authScheme.trim(),
+      headersJson: provider.headersJson.trim() || '{}',
+      genericParts: provider.useGenericResponsesTextParts,
+      apiKeySet: provider.apiKeySet,
+      apiKey: secretMarker(apiKey),
+      clearApiKey,
+      models: provider.models.map((model) => ({
+        id: model.modelId.trim(),
+        name: model.name.trim() || model.modelId.trim(),
+        wireApi: model.wireApi || provider.defaultWireApi,
+        enabled: model.enabled,
+        defaultModel: model.defaultModel,
+      })),
+    });
+  }
+
+  function matchingLLMTestResult(
+    provider: LLMProviderConfig,
+    results = llmTestResults,
+    draft = llmDraft,
+    apiKey = llmApiKey,
+    clearApiKey = llmClearApiKey,
+  ): LLMProviderTestState | undefined {
+    const result = results[provider.providerId];
+    if (!result) return undefined;
+    const selected = draft?.providerId === provider.providerId;
+    const current = selected && draft ? draft : provider;
+    const fingerprint = llmTestFingerprint(current, selected ? apiKey : '', selected ? clearApiKey : false);
+    return result.fingerprint === fingerprint ? result : undefined;
+  }
+
+  function providerStatusLabel(
+    provider: LLMProviderConfig,
+    results = llmTestResults,
+    draft = llmDraft,
+    apiKey = llmApiKey,
+    clearApiKey = llmClearApiKey,
+  ): string {
+    const test = matchingLLMTestResult(provider, results, draft, apiKey, clearApiKey);
+    if (test) return test.state === 'ok' ? '连接正常' : '连接失败';
+    if (!provider.enabled) return '已停用';
+    const hasDraftKey = draft?.providerId === provider.providerId && apiKey.trim() !== '';
+    return provider.apiKeySet || hasDraftKey ? '待测试' : '缺少密钥';
+  }
+
+  function providerStatusTone(
+    provider: LLMProviderConfig,
+    results = llmTestResults,
+    draft = llmDraft,
+    apiKey = llmApiKey,
+    clearApiKey = llmClearApiKey,
+  ): string {
+    const test = matchingLLMTestResult(provider, results, draft, apiKey, clearApiKey);
+    if (test) return test.state === 'ok' ? 'green' : 'red';
+    if (!provider.enabled) return 'gray';
+    const hasDraftKey = draft?.providerId === provider.providerId && apiKey.trim() !== '';
+    return provider.apiKeySet || hasDraftKey ? 'blue' : 'amber';
+  }
+
+  function onLLMProviderTypeChange(event: Event): void {
+    if (!llmDraft || !llmDraft.editable) return;
+    const providerType = (event.currentTarget as HTMLSelectElement).value;
+    const anthropic = providerType === 'anthropic';
+    llmDraft = {
+      ...llmDraft,
+      providerType,
+      defaultWireApi: anthropic ? 'messages' : 'responses',
+      authHeader: anthropic ? 'x-api-key' : 'Authorization',
+      authScheme: anthropic ? '' : 'Bearer',
+      models: llmDraft.models.map((model) => ({ ...model, wireApi: anthropic ? 'messages' : 'responses' })),
+    };
+  }
+
+  function addLLMModel(): void {
+    if (!llmDraft || !llmDraft.editable) return;
+    const model = createEmptyLLMModel(llmDraft.providerType, llmDraft.models.length === 0);
+    model.wireApi = llmDraft.providerType === 'anthropic' ? 'messages' : llmDraft.defaultWireApi;
+    llmDraft = { ...llmDraft, models: [...llmDraft.models, model] };
+  }
+
+  function removeLLMModel(index: number): void {
+    if (!llmDraft || !llmDraft.editable) return;
+    const removedDefault = llmDraft.models[index]?.defaultModel;
+    const models = llmDraft.models.filter((_, modelIndex) => modelIndex !== index);
+    if (removedDefault && models.length > 0) models[0] = { ...models[0], defaultModel: true };
+    llmDraft = { ...llmDraft, models };
+  }
+
+  function setDefaultLLMModel(index: number): void {
+    if (!llmDraft || !llmDraft.editable) return;
+    llmDraft = {
+      ...llmDraft,
+      models: llmDraft.models.map((model, modelIndex) => ({ ...model, defaultModel: modelIndex === index })),
+    };
+  }
+
+  function validatedLLMProvider(mode: 'save' | 'test'): LLMProviderConfig | null {
+    if (!llmDraft) return null;
+    const provider = cloneLLMProvider(llmDraft);
+    provider.name = provider.name.trim();
+    provider.baseUrl = provider.baseUrl.trim();
+    provider.authHeader = provider.authHeader.trim();
+    provider.authScheme = provider.authScheme.trim();
+    provider.headersJson = provider.headersJson.trim() || '{}';
+    provider.weight = Number(provider.weight || 0);
+    provider.models = provider.models.map((model) => ({
+      ...model,
+      modelId: model.modelId.trim(),
+      name: model.name.trim() || model.modelId.trim(),
+      description: model.description.trim(),
+      wireApi: model.wireApi || provider.defaultWireApi,
+      weight: Number(model.weight || 0),
+      scope: provider.scope === 'system' ? 'system' : model.scope,
+    }));
+    provider.providerId = provider.providerId.trim();
+    if (!provider.providerId && mode === 'save') {
+      llmError = 'Provider ID 必填';
+      return null;
+    }
+    if (mode === 'test' && !provider.providerId) {
+      provider.providerId = createProviderID();
+    }
+    if (mode === 'save' && llmCreating && llmProviders.some((item) => item.providerId === provider.providerId)) {
+      llmError = `Provider ID「${provider.providerId}」已存在`;
+      return null;
+    }
+    if (!provider.name && mode === 'save') {
+      llmError = 'Provider 名称必填';
+      return null;
+    }
+    if (!provider.name) provider.name = '连接测试';
+    if (!provider.baseUrl) {
+      llmError = 'Base URL 必填';
+      return null;
+    }
+    if (provider.models.length === 0) {
+      llmError = '请至少添加一个模型';
+      return null;
+    }
+    const emptyModel = provider.models.find((model) => !model.modelId);
+    if (emptyModel) {
+      llmError = '模型 ID 必填';
+      return null;
+    }
+    const modelIDs = provider.models.map((model) => model.modelId);
+    if (new Set(modelIDs).size !== modelIDs.length) {
+      llmError = '同一个 Provider 下的模型 ID 不能重复';
+      return null;
+    }
+    try {
+      const headers = JSON.parse(provider.headersJson) as unknown;
+      if (!headers || Array.isArray(headers) || typeof headers !== 'object') throw new Error('invalid');
+    } catch {
+      llmError = '自定义 Headers 必须是 JSON 对象';
+      return null;
+    }
+    if (!provider.models.some((model) => model.defaultModel)) provider.models[0].defaultModel = true;
+    llmError = '';
+    return provider;
+  }
+
+  async function persistLLMProvider(): Promise<void> {
+    if (!llmDraft?.editable || llmSaving) return;
+    const provider = validatedLLMProvider('save');
+    if (!provider) return;
+    llmSaving = true;
+    error = '';
+    message = '';
+    try {
+      const saved = await saveLLMProviderConfig(provider, llmClearApiKey ? '' : llmApiKey, llmClearApiKey);
+      const hasSystemDefault = saved.models.some((model) => model.defaultModel);
+      llmProviders = [
+        saved,
+        ...llmProviders
+          .filter((item) => item.providerId !== saved.providerId)
+          .map((item) => hasSystemDefault
+            ? { ...item, models: item.models.map((model) => ({ ...model, defaultModel: false })) }
+            : item),
+      ];
+      llmDraft = cloneLLMProvider(saved);
+      llmCreating = false;
+      llmApiKey = '';
+      llmClearApiKey = false;
+      message = '模型 Provider 已保存';
+    } catch (err) {
+      llmError = err instanceof Error ? err.message : String(err);
+    } finally {
+      llmSaving = false;
+    }
+  }
+
+  async function probeLLMProvider(): Promise<void> {
+    if (!llmDraft || llmTestingProviderId) return;
+    const provider = validatedLLMProvider('test');
+    if (!provider) {
+      const detail = llmError || '当前配置无法发起连接测试';
+      llmTestResults = {
+        ...llmTestResults,
+        [llmDraft.providerId]: {
+          state: 'error',
+          message: detail,
+          latencyMs: 0,
+          model: llmDraft.models.find((item) => item.defaultModel)?.modelId || '',
+          fingerprint: llmTestFingerprint(llmDraft, llmApiKey, llmClearApiKey),
+        },
+      };
+      llmError = '';
+      return;
+    }
+    if (llmClearApiKey) {
+      llmError = '清除 API Key 时不能测试连接';
+      return;
+    }
+    const model = provider.models.find((item) => item.enabled && item.defaultModel)
+      ?? provider.models.find((item) => item.enabled)
+      ?? provider.models[0];
+    llmTestingProviderId = provider.providerId;
+    llmError = '';
+    const fingerprint = llmTestFingerprint(provider, llmApiKey, llmClearApiKey);
+    try {
+      const result = await testLLMProviderConfig(provider, llmApiKey, model.modelId);
+      llmTestResults = {
+        ...llmTestResults,
+        [provider.providerId]: {
+          state: result.ok ? 'ok' : 'error',
+          message: result.message,
+          latencyMs: result.latencyMs,
+          model: result.model || model.modelId,
+          fingerprint,
+        },
+      };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      llmTestResults = {
+        ...llmTestResults,
+        [provider.providerId]: { state: 'error', message: detail, latencyMs: 0, model: model.modelId, fingerprint },
+      };
+    } finally {
+      llmTestingProviderId = '';
+    }
+  }
+
+  async function removeLLMProvider(): Promise<void> {
+    if (!llmDraft?.editable || llmCreating || llmDeleting) return;
+    const provider = llmDraft;
+    const activeHint = provider.activeFacadeTokenCount > 0
+      ? `当前仍有 ${provider.activeFacadeTokenCount} 个运行中的访问令牌，删除可能会被服务拒绝。\n\n`
+      : '';
+    if (!window.confirm(`${activeHint}确认删除 Provider「${provider.name}」及其模型关联吗？`)) return;
+    llmDeleting = true;
+    llmError = '';
+    try {
+      await deleteLLMProviderConfig(provider.providerId);
+      llmProviders = llmProviders.filter((item) => item.providerId !== provider.providerId);
+      const fallback = llmProviders[0];
+      llmDraft = fallback ? cloneLLMProvider(fallback) : null;
+      message = '模型 Provider 已删除';
+    } catch (err) {
+      llmError = err instanceof Error ? err.message : String(err);
+    } finally {
+      llmDeleting = false;
     }
   }
 
@@ -699,8 +1105,9 @@
   <div>
     <h2>系统配置</h2>
   </div>
-  <div class="run-command-metrics five">
+  <div class="run-command-metrics six">
     <button class:active={activeSection === 'gateway'} on:click={() => selectSection('gateway')}><span>能力</span><b>{capabilityCount}</b></button>
+    <button class:active={activeSection === 'models'} on:click={() => selectSection('models')}><span>模型</span><b>{llmProviders.length}</b></button>
     <button class:active={activeSection === 'webhook'} on:click={() => selectSection('webhook')}><span>Webhook</span><b>{webhookSources.length}</b></button>
     <button class:active={activeSection === 'runtime'} on:click={() => selectSection('runtime')}><span>运行环境</span><b>1</b></button>
     <button class:active={activeSection === 'workspace'} on:click={() => selectSection('workspace')}><span>工作文件</span><b>{workspaces.length}</b></button>
@@ -766,11 +1173,20 @@
                     <div>状态</div>
                   </div>
                   {#each set.methods as method}
-                    <div class="tr">
-                      <div><code>{method.methodFullName}</code></div>
-                      <div>{method.serviceId}</div>
-                      <div>{method.instanceId}</div>
-                      <div>
+                    <div class="tr cap-row">
+                      <div class="cap-method-cell">
+                        <span class="cap-cell-label">可调用能力</span>
+                        <code class="cap-method-code">{method.methodFullName}</code>
+                      </div>
+                      <div class="cap-detail-cell cap-source-cell">
+                        <span class="cap-cell-label">接入源</span>
+                        <span class="cap-cell-value">{method.serviceId}</span>
+                      </div>
+                      <div class="cap-detail-cell cap-instance-cell">
+                        <span class="cap-cell-label">连接实例</span>
+                        <span class="cap-cell-value">{method.instanceId}</span>
+                      </div>
+                      <div class="cap-status-cell">
                         <span class="chip {method.backendInstanceStatus === 'running' ? 'green' : 'gray'}">
                           {method.backendInstanceStatus || '-'}
                         </span>
@@ -782,6 +1198,198 @@
             </div>
           {/each}
         {/if}
+      </div>
+    {/if}
+  </section>
+  {:else if activeSection === 'models'}
+  <section class="config-card llm-config-card">
+    <div class="panel-head llm-panel-head">
+      <div>
+        <h2>模型管理</h2>
+        <p>配置 Agent 可使用的模型服务。API Key 只写入服务端，页面不会读取明文。</p>
+      </div>
+      <button class="primary" on:click={openCreateLLMProvider} disabled={llmSaving || llmDeleting}>＋ 新增 Provider</button>
+    </div>
+    {#if llmError}
+      <div class="alert danger llm-page-alert">{llmError}</div>
+    {/if}
+    {#if llmLoading && llmProviders.length === 0 && !llmCreating}
+      <div class="llm-loading">正在读取模型配置…</div>
+    {:else if llmProviders.length === 0 && !llmCreating}
+      <div class="llm-empty-state">
+        <div class="llm-empty-mark" aria-hidden="true">AI</div>
+        <h3>还没有可管理的 Provider</h3>
+        <p>新增一个模型服务，配置 Base URL、API Key 和模型 ID 后即可供 Agent 使用。</p>
+        <button class="primary" on:click={openCreateLLMProvider}>新增 Provider</button>
+      </div>
+    {:else}
+      <div class="llm-manager">
+        <aside class="llm-provider-rail" aria-label="Provider 列表">
+          <div class="llm-provider-rail-head">
+            <div><b>Provider</b><span>{llmProviders.length} 个来源</span></div>
+            <button class="llm-add-provider" title="新增 Provider" aria-label="新增 Provider" on:click={openCreateLLMProvider} disabled={llmSaving || llmDeleting}>＋</button>
+          </div>
+          <div class="llm-provider-list">
+            {#if llmCreating && llmDraft}
+              <button class="llm-provider-item active draft" on:click={openCreateLLMProvider}>
+                <span class="llm-provider-status {providerStatusTone(llmDraft, llmTestResults, llmDraft, llmApiKey, llmClearApiKey)}" aria-hidden="true"></span>
+                <span class="llm-provider-copy">
+                  <b>{llmDraft.name || '新 Provider'}</b>
+                  <span class="llm-provider-meta"><em class="llm-source-badge system">草稿</em><code>{llmDraft.providerType}</code><small>{providerStatusLabel(llmDraft, llmTestResults, llmDraft, llmApiKey, llmClearApiKey)}</small></span>
+                </span>
+                <span class="llm-model-count">{llmDraft.models.length}<small>模型</small></span>
+              </button>
+            {/if}
+            {#each llmProviders as provider (provider.providerId)}
+              <button
+                class="llm-provider-item"
+                class:active={!llmCreating && llmDraft?.providerId === provider.providerId}
+                on:click={() => selectLLMProvider(provider)}
+                disabled={llmSaving || llmDeleting}
+              >
+                <span class="llm-provider-status {providerStatusTone(provider, llmTestResults, llmDraft, llmApiKey, llmClearApiKey)}" aria-hidden="true"></span>
+                <span class="llm-provider-copy">
+                  <b>{provider.name || provider.providerId}</b>
+                  <span class="llm-provider-meta">
+                    <em class="llm-source-badge {provider.scope === 'env_default' ? 'env' : 'system'}">{providerScopeLabel(provider.scope)}</em>
+                    <code>{provider.providerType}</code>
+                    <small>{providerStatusLabel(provider, llmTestResults, llmDraft, llmApiKey, llmClearApiKey)}</small>
+                  </span>
+                </span>
+                <span class="llm-model-count">{provider.models.length}<small>模型</small></span>
+              </button>
+            {/each}
+          </div>
+        </aside>
+
+        <section class="llm-provider-editor">
+          {#if llmDraft}
+            <div class="llm-editor-head">
+              <div class="llm-editor-identity">
+                <span class="llm-provider-glyph" aria-hidden="true"><i></i><i></i><i></i></span>
+                <div>
+                  <div class="llm-editor-title-row">
+                    <h3>{llmDraft.name || '新 Provider'}</h3>
+                    <span class="llm-source-badge {llmDraft.scope === 'env_default' ? 'env' : 'system'}">{llmCreating ? '未保存' : providerScopeLabel(llmDraft.scope)}</span>
+                  </div>
+                  <code>{llmDraft.providerId}</code>
+                </div>
+              </div>
+              <div class="llm-editor-actions">
+                {#if llmCreating}
+                  <button class="ghost" on:click={cancelCreateLLMProvider} disabled={llmSaving}>取消</button>
+                {:else if llmDraft.editable}
+                  <button class="danger" on:click={removeLLMProvider} disabled={llmDeleting || llmSaving}>{llmDeleting ? '删除中…' : '删除'}</button>
+                {/if}
+              </div>
+            </div>
+
+            <div
+              class="llm-connectivity-strip {llmDraftTestResult?.state ?? 'idle'}"
+              role="status"
+              aria-live="polite"
+              aria-busy={llmTestingProviderId === llmDraft.providerId}
+            >
+              <span class="llm-connectivity-pulse" aria-hidden="true"></span>
+              <div>
+                <b>{llmTestingProviderId === llmDraft.providerId ? '正在验证连接…' : llmDraftTestResult?.state === 'ok' ? '连接正常' : llmDraftTestResult?.state === 'error' ? '连接失败' : llmCreating ? '测试当前草稿' : '尚未测试连接'}</b>
+                <small>
+                  {#if llmTestingProviderId === llmDraft.providerId}
+                    正在请求 {llmDraft.models.find((model) => model.defaultModel)?.modelId || '默认模型'}
+                  {:else if llmDraftTestResult}
+                    {llmDraftTestResult.message}{llmDraftTestResult.latencyMs > 0 ? ` · ${llmDraftTestResult.latencyMs} ms` : ''}
+                  {:else if llmCreating}
+                    当前测试不会保存或创建 Provider。
+                  {:else}
+                    当前配置尚未产生测试结果。
+                  {/if}
+                </small>
+              </div>
+              <button on:click={probeLLMProvider} disabled={Boolean(llmTestingProviderId) || llmSaving || llmClearApiKey}>{llmTestingProviderId === llmDraft.providerId ? '测试中…' : llmCreating ? '测试草稿' : '测试连接'}</button>
+            </div>
+
+            {#if !llmDraft.editable}
+              <div class="llm-readonly-note">
+                <span class="llm-source-badge env">环境变量</span>
+                此 Provider 由 daemon 启动环境自动生成，只读展示。请修改对应环境变量并重启 daemon 后刷新。
+              </div>
+            {/if}
+
+            <fieldset class="llm-provider-form" disabled={!llmDraft.editable || llmSaving}>
+              <div class="llm-form-grid">
+                <label class="llm-field llm-span-2"><span>Provider ID <small>{llmCreating ? '创建后不可修改' : '不可修改'}</small></span><input bind:value={llmDraft.providerId} disabled={!llmCreating} placeholder="例如 openai-main"></label>
+                <label class="llm-field"><span>名称</span><input bind:value={llmDraft.name} placeholder="例如 MiniMax"></label>
+                <label class="llm-field"><span>类型</span><select value={llmDraft.providerType} on:change={onLLMProviderTypeChange}><option value="openai">OpenAI Compatible</option><option value="anthropic">Anthropic Compatible</option></select></label>
+                <label class="llm-field llm-span-2"><span>Base URL</span><input bind:value={llmDraft.baseUrl} placeholder={llmDraft.providerType === 'anthropic' ? 'https://api.anthropic.com/v1' : 'https://api.example.com/v1'}></label>
+                <label class="llm-field"><span>API Key</span><input type="password" bind:value={llmApiKey} disabled={llmClearApiKey || !llmDraft.editable} placeholder={llmDraft.apiKeySet ? '••••••••' : '输入 API Key'} autocomplete="new-password"><small class="llm-field-hint">{llmDraft.apiKeySet ? '已设置，留空不修改' : '尚未设置'}</small></label>
+                <label class="llm-field"><span>Wire API</span><select bind:value={llmDraft.defaultWireApi}>{#if llmDraft.providerType === 'anthropic'}<option value="messages">messages</option>{:else}<option value="responses">responses</option><option value="chat_completions">chat_completions</option>{/if}</select></label>
+              </div>
+              <div class="llm-switch-row">
+                <div class="llm-switch-options">
+                  <label><input type="checkbox" bind:checked={llmDraft.enabled}> 启用 Provider</label>
+                  {#if llmDraft.apiKeySet}
+                    <label class="danger-option"><input type="checkbox" bind:checked={llmClearApiKey}> 保存时清除 API Key</label>
+                  {/if}
+                  {#if llmDraft.activeFacadeTokenCount > 0}<span class="chip blue">{llmDraft.activeFacadeTokenCount} 个活跃令牌</span>{/if}
+                </div>
+                <label class="llm-weight-field"><span>路由权重</span><input type="number" min="0" bind:value={llmDraft.weight}></label>
+              </div>
+
+              <details class="llm-advanced" bind:open={llmAdvancedOpen}>
+                <summary>高级请求设置 <span>认证 Header、自定义 Headers 与 Responses 文本兼容</span></summary>
+                <div class="llm-form-grid advanced">
+                  <label class="llm-field"><span>认证 Header</span><input bind:value={llmDraft.authHeader} placeholder="Authorization"></label>
+                  <label class="llm-field"><span>认证 Scheme</span><input bind:value={llmDraft.authScheme} placeholder="Bearer"></label>
+                  <label class="llm-field llm-span-2"><span>自定义 Headers（JSON）</span><textarea rows="3" bind:value={llmDraft.headersJson} spellcheck="false" placeholder="自定义请求头 JSON 对象"></textarea></label>
+                  {#if llmDraft.providerType === 'openai'}
+                    <label class="llm-generic-parts llm-span-2"><input type="checkbox" bind:checked={llmDraft.useGenericResponsesTextParts}> 使用通用 Responses 文本 part 格式</label>
+                  {/if}
+                </div>
+              </details>
+
+              <div class="llm-model-section">
+                <div class="llm-model-section-head">
+                  <div><h4>模型</h4><span>{llmDraft.models.length} 个模型绑定到此 Provider</span></div>
+                  <button type="button" on:click={addLLMModel}>＋ 添加模型</button>
+                </div>
+                {#if llmDraft.models.length === 0}
+                  <button type="button" class="llm-model-empty" on:click={addLLMModel}>还没有模型。点击添加第一个模型。</button>
+                {:else}
+                  <div class="llm-model-list">
+                    {#each llmDraft.models as model, index}
+                      <div class="llm-model-row">
+                        <div class="llm-model-primary">
+                          <label class="llm-field llm-model-id"><span>模型 ID</span><input bind:value={model.modelId} placeholder="gpt-4.1-mini"></label>
+                          <label class="llm-field"><span>显示名称</span><input bind:value={model.name} placeholder={model.modelId || '可选'}></label>
+                        </div>
+                        <label class="llm-field llm-model-description"><span>描述</span><input bind:value={model.description} placeholder="用途、上下文长度或能力说明（可选）"></label>
+                        <div class="llm-model-controls">
+                          <label class="llm-control-field llm-model-wire"><span>Wire API</span><select bind:value={model.wireApi}>{#if llmDraft.providerType === 'anthropic'}<option value="messages">messages</option>{:else}<option value="responses">responses</option><option value="chat_completions">chat_completions</option>{/if}</select></label>
+                          <label class="llm-control-field llm-model-weight"><span>权重</span><input type="number" min="0" bind:value={model.weight}></label>
+                          <label class="llm-model-toggle"><input type="radio" name="llm-default-model" checked={model.defaultModel} on:change={() => setDefaultLLMModel(index)}> 系统默认</label>
+                          <label class="llm-model-toggle"><input type="checkbox" bind:checked={model.enabled}> 启用</label>
+                          <button type="button" class="danger ghost llm-model-remove" on:click={() => removeLLMModel(index)}>移除</button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            </fieldset>
+
+            {#if llmDraft.editable}
+              <div class="llm-editor-footer">
+                <span>{llmDraft.apiKeySet ? '密钥已保存，页面不会读取明文；空白提交不会覆盖。' : '保存前请填写 API Key。'}</span>
+                <div class="toolbar">
+                  {#if llmCreating}<button class="ghost" on:click={cancelCreateLLMProvider} disabled={llmSaving}>取消</button>{/if}
+                  <button class="primary" on:click={persistLLMProvider} disabled={llmSaving || llmDeleting}>{llmSaving ? '保存中…' : llmCreating ? '创建 Provider' : '保存修改'}</button>
+                </div>
+              </div>
+            {/if}
+          {:else}
+            <div class="llm-editor-empty"><p>从左侧选择一个 Provider，或新增配置。</p><button class="primary" on:click={openCreateLLMProvider}>新增 Provider</button></div>
+          {/if}
+        </section>
       </div>
     {/if}
   </section>
@@ -1013,13 +1621,16 @@
   }
   .cap-set-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     margin-bottom: 4px;
   }
   .cap-set-head small {
+    min-width: 0;
     color: var(--muted);
     font-family: var(--mono);
+    overflow-wrap: anywhere;
   }
   .cap-set-desc {
     margin: 2px 0 4px;

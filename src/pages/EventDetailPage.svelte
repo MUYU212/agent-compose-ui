@@ -1,6 +1,11 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import CloseOutlined from '@ant-design/icons-svg/es/asn/CloseOutlined';
+  import FileOutlined from '@ant-design/icons-svg/es/asn/FileOutlined';
+  import PaperClipOutlined from '@ant-design/icons-svg/es/asn/PaperClipOutlined';
+  import ReloadOutlined from '@ant-design/icons-svg/es/asn/ReloadOutlined';
+  import { onDestroy, onMount, tick } from 'svelte';
 
+  import AntIcon from '../components/AntIcon.svelte';
   import {
     getAutomationRun,
     getAutomationTask,
@@ -16,6 +21,7 @@
     type TopicEventSession,
   } from '../api/loaders';
   import {
+    deleteWorkSessionAttachment,
     getWorkSession,
     getWorkSessionProxy,
     listWorkSessionCells,
@@ -23,12 +29,15 @@
     resumeWorkSession,
     sendWorkSessionMessageStream,
     stopWorkSession,
+    uploadWorkSessionAttachment,
+    type WorkSessionAttachment,
     type WorkSessionCell,
     type WorkSessionDetail,
     type WorkSessionEvent,
   } from '../api/sessions';
   import { apiPath } from '../paths';
   import { CellType } from '@chaitin-ai/agent-compose-client/agentcompose/v1/agentcompose_pb.js';
+  import { composeAgentMessage, parseAgentMessage, type MessageAttachment } from '../model/messageAttachments';
   import { mapLoaderRunStatus, mapSessionStatus, statusTone } from '../model/runs';
   import { appPath } from '../paths';
   import { formatBeijingTime } from '../time';
@@ -50,6 +59,15 @@
     events: WorkSessionEvent[];
   };
 
+  type ComposerAttachment = {
+    localId: string;
+    file: File;
+    status: 'uploading' | 'uploaded' | 'error';
+    error: string;
+    controller: AbortController | null;
+    uploaded: WorkSessionAttachment | null;
+  };
+
   let loading = true;
   let error = '';
   let event: TopicEvent | null = null;
@@ -62,12 +80,24 @@
   let sessionAction: { sessionId: string; action: 'stop' | 'resume' } | null = null;
   let jupyterOpeningSessionId = '';
   let messageDrafts: Record<string, string> = {};
+  let messageAttachmentDrafts: Record<string, ComposerAttachment[]> = {};
+  let messageDragDepths: Record<string, number> = {};
   let sendingSessionId = '';
   let messageAbort: AbortController | null = null;
+  let messageAttachmentSequence = 0;
+  const composingMessageSessions = new Set<string>();
   const cellListElements = new Map<string, HTMLElement>();
+  const messageFileInputs = new Map<string, HTMLInputElement>();
 
   onMount(() => {
     void load();
+  });
+
+  onDestroy(() => {
+    messageAbort?.abort();
+    for (const [sessionId, attachments] of Object.entries(messageAttachmentDrafts)) {
+      discardMessageAttachments(sessionId, attachments);
+    }
   });
 
   async function load(): Promise<void> {
@@ -274,10 +304,18 @@
     return Boolean(cell.agent) || cell.type === CellType.AGENT || cell.id.startsWith('pending-agent-');
   }
 
+  function parsedCellMessage(cell: WorkSessionCell): { text: string; attachments: MessageAttachment[] } {
+    if (cell.id.startsWith('pending-user-')) return parseAgentMessage(cell.output || '');
+    if (isAgentCell(cell) && cell.source) return parseAgentMessage(cell.source);
+    return { text: '', attachments: [] };
+  }
+
   function messageSource(cell: WorkSessionCell): string {
-    if (cell.id.startsWith('pending-user-')) return cell.output;
-    if (cell.agent && cell.source) return cell.source;
-    return '';
+    return parsedCellMessage(cell).text;
+  }
+
+  function messageCellAttachments(cell: WorkSessionCell): MessageAttachment[] {
+    return parsedCellMessage(cell).attachments;
   }
 
   function messageOutput(cell: WorkSessionCell): string {
@@ -335,6 +373,241 @@
 
   function canSendMessage(trace: SessionTrace): boolean {
     return Boolean(trace.link.sessionId) && sessionStatus(trace) === '运行中' && sendingSessionId !== trace.link.sessionId && !hasActiveReply(trace);
+  }
+
+  function messageAttachmentsFor(sessionId: string): ComposerAttachment[] {
+    return messageAttachmentDrafts[sessionId] || [];
+  }
+
+  function setMessageAttachments(sessionId: string, attachments: ComposerAttachment[]): void {
+    if (!sessionId) return;
+    if (attachments.length === 0) {
+      const next = { ...messageAttachmentDrafts };
+      delete next[sessionId];
+      messageAttachmentDrafts = next;
+      return;
+    }
+    messageAttachmentDrafts = { ...messageAttachmentDrafts, [sessionId]: attachments };
+  }
+
+  function discardMessageAttachments(sessionId: string, attachments: ComposerAttachment[]): void {
+    for (const attachment of attachments) {
+      attachment.controller?.abort();
+      if (sessionId && attachment.uploaded?.id) {
+        void deleteWorkSessionAttachment(sessionId, attachment.uploaded.id).catch(() => {});
+      }
+    }
+  }
+
+  function canAttachFiles(trace: SessionTrace): boolean {
+    return canSendMessage(trace);
+  }
+
+  function composerCanSend(trace: SessionTrace): boolean {
+    if (!canSendMessage(trace)) return false;
+    const attachments = messageAttachmentsFor(trace.link.sessionId);
+    if (attachments.some((item) => item.status !== 'uploaded')) return false;
+    return Boolean((messageDrafts[trace.link.sessionId] || '').trim()) || attachments.length > 0;
+  }
+
+  function composerHint(trace: SessionTrace): string {
+    const sessionId = trace.link.sessionId;
+    if ((messageDragDepths[sessionId] || 0) > 0) return '松开文件即可添加';
+    const attachments = messageAttachmentsFor(sessionId);
+    const uploading = attachments.filter((item) => item.status === 'uploading').length;
+    if (uploading > 0) return `正在上传 ${uploading} 个附件…`;
+    const failed = attachments.filter((item) => item.status === 'error').length;
+    if (failed > 0) return `${failed} 个附件上传失败，可重试或移除`;
+    if (attachments.length > 0) return `${attachments.length} 个附件已就绪`;
+    return messageInputHint(trace);
+  }
+
+  function newMessageAttachmentId(): string {
+    messageAttachmentSequence += 1;
+    return globalThis.crypto?.randomUUID?.() || `attachment-${Date.now()}-${messageAttachmentSequence}`;
+  }
+
+  function clipboardFileExtension(mimeType: string): string {
+    const known: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/gif': 'gif',
+      'image/webp': 'webp',
+      'application/pdf': 'pdf',
+      'application/json': 'json',
+      'text/plain': 'txt',
+    };
+    return known[mimeType.toLowerCase()] || 'bin';
+  }
+
+  function normalizeIncomingFile(file: File, index: number): File {
+    if (file.name.trim()) return file;
+    const name = `clipboard-${Date.now()}-${index + 1}.${clipboardFileExtension(file.type)}`;
+    return new File([file], name, { type: file.type, lastModified: file.lastModified || Date.now() });
+  }
+
+  function updateMessageAttachment(sessionId: string, localId: string, patch: Partial<ComposerAttachment>): void {
+    const attachments = messageAttachmentsFor(sessionId);
+    if (!attachments.some((item) => item.localId === localId)) return;
+    setMessageAttachments(sessionId, attachments.map((item) => item.localId === localId ? { ...item, ...patch } : item));
+  }
+
+  async function uploadMessageAttachment(trace: SessionTrace, attachment: ComposerAttachment): Promise<void> {
+    const sessionId = trace.link.sessionId;
+    if (!sessionId || !canAttachFiles(trace)) return;
+    const controller = new AbortController();
+    updateMessageAttachment(sessionId, attachment.localId, { status: 'uploading', error: '', controller, uploaded: null });
+    try {
+      const uploaded = await uploadWorkSessionAttachment(sessionId, attachment.file, controller.signal);
+      if (controller.signal.aborted) {
+        void deleteWorkSessionAttachment(sessionId, uploaded.id).catch(() => {});
+        return;
+      }
+      updateMessageAttachment(sessionId, attachment.localId, { status: 'uploaded', error: '', controller: null, uploaded });
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      updateMessageAttachment(sessionId, attachment.localId, {
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        controller: null,
+        uploaded: null,
+      });
+    }
+  }
+
+  function queueMessageFiles(trace: SessionTrace, rawFiles: File[]): void {
+    const sessionId = trace.link.sessionId;
+    if (!sessionId || !canAttachFiles(trace) || rawFiles.length === 0) return;
+    const queued = rawFiles.map((file, index): ComposerAttachment => ({
+      localId: newMessageAttachmentId(),
+      file: normalizeIncomingFile(file, index),
+      status: 'uploading',
+      error: '',
+      controller: null,
+      uploaded: null,
+    }));
+    setMessageAttachments(sessionId, [...messageAttachmentsFor(sessionId), ...queued]);
+    for (const attachment of queued) void uploadMessageAttachment(trace, attachment);
+  }
+
+  function removeMessageAttachment(sessionId: string, localId: string): void {
+    const attachments = messageAttachmentsFor(sessionId);
+    const attachment = attachments.find((item) => item.localId === localId);
+    attachment?.controller?.abort();
+    setMessageAttachments(sessionId, attachments.filter((item) => item.localId !== localId));
+    if (attachment?.uploaded?.id) {
+      void deleteWorkSessionAttachment(sessionId, attachment.uploaded.id).catch((err) => {
+        error = `附件已从消息移除，但服务器文件清理失败：${err instanceof Error ? err.message : String(err)}`;
+      });
+    }
+  }
+
+  function retryMessageAttachment(trace: SessionTrace, localId: string): void {
+    const attachment = messageAttachmentsFor(trace.link.sessionId).find((item) => item.localId === localId);
+    if (!attachment || attachment.status !== 'error') return;
+    void uploadMessageAttachment(trace, attachment);
+  }
+
+  function registerMessageFileInput(node: HTMLInputElement, sessionId: string): { destroy: () => void } {
+    if (sessionId) messageFileInputs.set(sessionId, node);
+    return {
+      destroy: () => {
+        if (sessionId && messageFileInputs.get(sessionId) === node) messageFileInputs.delete(sessionId);
+      },
+    };
+  }
+
+  function openMessageFilePicker(trace: SessionTrace): void {
+    if (!canAttachFiles(trace)) return;
+    messageFileInputs.get(trace.link.sessionId)?.click();
+  }
+
+  function handleMessageFileSelection(event: Event, trace: SessionTrace): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = Array.from(input.files || []);
+    input.value = '';
+    queueMessageFiles(trace, files);
+  }
+
+  function handleMessagePaste(event: ClipboardEvent, trace: SessionTrace): void {
+    if (!canAttachFiles(trace) || !event.clipboardData) return;
+    const itemFiles = Array.from(event.clipboardData.items)
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => Boolean(file));
+    const files = itemFiles.length > 0 ? itemFiles : Array.from(event.clipboardData.files);
+    if (files.length === 0) return;
+    event.preventDefault();
+    queueMessageFiles(trace, files);
+  }
+
+  function dragContainsFiles(event: DragEvent): boolean {
+    return Array.from(event.dataTransfer?.types || []).includes('Files');
+  }
+
+  function setMessageDragDepth(sessionId: string, depth: number): void {
+    if (depth <= 0) {
+      const next = { ...messageDragDepths };
+      delete next[sessionId];
+      messageDragDepths = next;
+      return;
+    }
+    messageDragDepths = { ...messageDragDepths, [sessionId]: depth };
+  }
+
+  function handleMessageDragEnter(event: DragEvent, trace: SessionTrace): void {
+    if (!dragContainsFiles(event)) return;
+    event.preventDefault();
+    if (!canAttachFiles(trace)) return;
+    const sessionId = trace.link.sessionId;
+    setMessageDragDepth(sessionId, (messageDragDepths[sessionId] || 0) + 1);
+  }
+
+  function handleMessageDragOver(event: DragEvent, trace: SessionTrace): void {
+    if (!dragContainsFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = canAttachFiles(trace) ? 'copy' : 'none';
+  }
+
+  function handleMessageDragLeave(event: DragEvent, sessionId: string): void {
+    if ((messageDragDepths[sessionId] || 0) === 0) return;
+    event.preventDefault();
+    setMessageDragDepth(sessionId, Math.max(0, (messageDragDepths[sessionId] || 0) - 1));
+  }
+
+  function handleMessageDrop(event: DragEvent, trace: SessionTrace): void {
+    if (!dragContainsFiles(event)) return;
+    event.preventDefault();
+    setMessageDragDepth(trace.link.sessionId, 0);
+    if (!canAttachFiles(trace)) return;
+    queueMessageFiles(trace, Array.from(event.dataTransfer?.files || []));
+  }
+
+  function messageAttachmentName(item: ComposerAttachment): string {
+    return item.uploaded?.name || item.file.name;
+  }
+
+  function formatAttachmentSize(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit += 1;
+    }
+    const digits = unit === 0 || value >= 10 ? 0 : 1;
+    return `${value.toFixed(digits)} ${units[unit]}`;
+  }
+
+  function uploadedMessageAttachments(sessionId: string): MessageAttachment[] {
+    return messageAttachmentsFor(sessionId).flatMap((item) => item.uploaded ? [{
+      id: item.uploaded.id,
+      name: item.uploaded.name,
+      size: item.uploaded.size,
+      mimeType: item.uploaded.contentType,
+      path: item.uploaded.guestPath,
+    }] : []);
   }
 
   function messageInputHint(trace: SessionTrace): string {
@@ -474,6 +747,7 @@
         id: cellId,
         source: '',
         output: chunk,
+        stderr: '',
         type: CellType.AGENT,
         exitCode: 0,
         success: true,
@@ -496,6 +770,7 @@
         id: userCellId,
         source: '',
         output: message,
+        stderr: '',
         type: CellType.UNSPECIFIED,
         exitCode: 0,
         success: true,
@@ -509,6 +784,7 @@
         id: agentCellId,
         source: '',
         output: '',
+        stderr: '',
         type: CellType.AGENT,
         exitCode: 0,
         success: true,
@@ -548,13 +824,18 @@
 
   async function sendMessage(trace: SessionTrace): Promise<void> {
     const sessionId = trace.link.sessionId;
-    const message = (messageDrafts[sessionId] || '').trim();
-    if (!message || !canSendMessage(trace)) return;
+    if (!composerCanSend(trace)) return;
+    const text = (messageDrafts[sessionId] || '').trim();
+    const sentAttachments = uploadedMessageAttachments(sessionId);
+    const agentMessage = composeAgentMessage(text, sentAttachments);
     messageAbort?.abort();
     const controller = new AbortController();
     messageAbort = controller;
     sendingSessionId = sessionId;
     updateMessageDraft(sessionId, '');
+    setMessageAttachments(sessionId, []);
+    const fileInput = messageFileInputs.get(sessionId);
+    if (fileInput) fileInput.value = '';
     error = '';
     let pendingCellId = '';
     try {
@@ -562,8 +843,8 @@
       const agent = latestCellAgent(trace);
       const userCellId = `pending-user-${sentAt}`;
       pendingCellId = `pending-agent-${sentAt}`;
-      insertPendingMessagePair(sessionId, userCellId, pendingCellId, message, agent);
-      await sendWorkSessionMessageStream(sessionId, agent, message, (event) => {
+      insertPendingMessagePair(sessionId, userCellId, pendingCellId, agentMessage, agent);
+      await sendWorkSessionMessageStream(sessionId, agent, agentMessage, (event) => {
         if (event.type === 'started' && event.runId) {
           replacePendingCellId(sessionId, pendingCellId, event.runId);
           pendingCellId = event.runId;
@@ -606,9 +887,16 @@
   }
 
   function handleMessageKeydown(event: KeyboardEvent, trace: SessionTrace): void {
-    if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.ctrlKey) return;
+    if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (composingMessageSessions.has(trace.link.sessionId) || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
+    if (!composerCanSend(trace)) return;
     void sendMessage(trace);
+  }
+
+  function finishMessageComposition(sessionId: string, value: string): void {
+    composingMessageSessions.delete(sessionId);
+    updateMessageDraft(sessionId, value);
   }
 
   $: stoppableTrace = sessionTraces.find(canStopSession) || null;
@@ -708,6 +996,17 @@
                                 {#if messageSource(cell)}
                                   <pre class="message-source">{messageSource(cell)}</pre>
                                 {/if}
+                                {#if messageCellAttachments(cell).length > 0}
+                                  <div class="message-attachment-list" aria-label="消息附件">
+                                    {#each messageCellAttachments(cell) as attachment (attachment.id || attachment.path)}
+                                      <div class="message-attachment" title={attachment.path}>
+                                        <span class="attachment-file-icon"><AntIcon definition={FileOutlined} /></span>
+                                        <span class="attachment-name">{attachment.name}</span>
+                                        <small>{formatAttachmentSize(attachment.size)}</small>
+                                      </div>
+                                    {/each}
+                                  </div>
+                                {/if}
                               </div>
                               <div class="message-cell-meta">
                                 <span>{formatTime(cell.createdAt)}</span>
@@ -727,20 +1026,54 @@
                   {:else}
                     <div class="empty compact-empty">暂无会话输出。</div>
                   {/if}
-                  <div class="message-composer" class:disabled={!canSendMessage(trace)}>
+                  <div
+                    class="message-composer"
+                    role="group"
+                    aria-label="消息输入"
+                    class:disabled={!canSendMessage(trace)}
+                    class:dragging={(messageDragDepths[trace.link.sessionId] || 0) > 0}
+                    on:dragenter={(event) => handleMessageDragEnter(event, trace)}
+                    on:dragover={(event) => handleMessageDragOver(event, trace)}
+                    on:dragleave={(event) => handleMessageDragLeave(event, trace.link.sessionId)}
+                    on:drop={(event) => handleMessageDrop(event, trace)}
+                  >
+                    {#if messageAttachmentsFor(trace.link.sessionId).length > 0}
+                      <div class="composer-attachment-list" aria-label="待发送附件">
+                        {#each messageAttachmentsFor(trace.link.sessionId) as attachment (attachment.localId)}
+                          <div class="composer-attachment" class:failed={attachment.status === 'error'} class:uploading={attachment.status === 'uploading'} title={attachment.error || messageAttachmentName(attachment)}>
+                            <span class="attachment-file-icon"><AntIcon definition={FileOutlined} /></span>
+                            <span class="composer-attachment-name">{messageAttachmentName(attachment)}</span>
+                            <small>{formatAttachmentSize(attachment.uploaded?.size ?? attachment.file.size)}</small>
+                            <span class="composer-attachment-state">{attachment.status === 'uploading' ? '上传中' : attachment.status === 'error' ? '失败' : '已就绪'}</span>
+                            {#if attachment.status === 'error'}
+                              <button type="button" title="重新上传" aria-label={`重新上传 ${messageAttachmentName(attachment)}`} on:click={() => retryMessageAttachment(trace, attachment.localId)}><AntIcon definition={ReloadOutlined} /></button>
+                            {/if}
+                            <button type="button" title="移除附件" aria-label={`移除 ${messageAttachmentName(attachment)}`} on:click={() => removeMessageAttachment(trace.link.sessionId, attachment.localId)}><AntIcon definition={CloseOutlined} /></button>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
                     <textarea
                       rows="3"
                       value={messageDrafts[trace.link.sessionId] || ''}
                       placeholder={canSendMessage(trace) ? '输入消息' : messageInputHint(trace)}
                       disabled={!canSendMessage(trace)}
                       on:input={(event) => updateMessageDraft(trace.link.sessionId, event.currentTarget.value)}
+                      on:compositionstart={() => { composingMessageSessions.add(trace.link.sessionId); }}
+                      on:compositionend={(event) => finishMessageComposition(trace.link.sessionId, event.currentTarget.value)}
+                      on:blur={() => { composingMessageSessions.delete(trace.link.sessionId); }}
                       on:keydown={(event) => handleMessageKeydown(event, trace)}
+                      on:paste={(event) => handleMessagePaste(event, trace)}
                     ></textarea>
                     <div class="composer-actions">
-                      <span>{messageInputHint(trace)}</span>
+                      <div class="composer-tools">
+                        <input use:registerMessageFileInput={trace.link.sessionId} class="message-file-input" type="file" multiple disabled={!canAttachFiles(trace)} on:change={(event) => handleMessageFileSelection(event, trace)}>
+                        <button type="button" class="attachment-button" disabled={!canAttachFiles(trace)} title="添加附件（也可拖拽或粘贴文件）" aria-label="添加附件" on:click={() => openMessageFilePicker(trace)}><AntIcon definition={PaperClipOutlined} /></button>
+                        <span class="composer-hint" class:uploading={messageAttachmentsFor(trace.link.sessionId).some((item) => item.status === 'uploading')} class:failed={messageAttachmentsFor(trace.link.sessionId).some((item) => item.status === 'error')}>{composerHint(trace)}</span>
+                      </div>
                       <button
                         class="compact-button primary-action"
-                        disabled={!canSendMessage(trace) || !(messageDrafts[trace.link.sessionId] || '').trim()}
+                        disabled={!composerCanSend(trace)}
                         on:click={() => sendMessage(trace)}
                       >
                         {sendingSessionId === trace.link.sessionId ? '发送中...' : '发送'}
@@ -1437,6 +1770,129 @@
     overflow-wrap: anywhere;
   }
 
+  .message-attachment-list,
+  .composer-attachment-list {
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .message-attachment-list {
+    margin-top: 2px;
+  }
+
+  .message-attachment,
+  .composer-attachment {
+    min-width: 0;
+    max-width: 100%;
+    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    box-sizing: border-box;
+    padding: 4px 7px;
+    border: 1px solid #dbe3ee;
+    border-radius: 6px;
+    background: #f8fafc;
+    color: #475569;
+    font-size: 11px;
+    line-height: 16px;
+  }
+
+  .message-attachment {
+    display: inline-grid;
+    grid-template-columns: 14px minmax(70px, auto) auto;
+  }
+
+  .composer-attachment {
+    width: min(100%, 500px);
+  }
+
+  .attachment-file-icon {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #64748b;
+  }
+
+  .attachment-file-icon :global(svg) {
+    width: 14px;
+    height: 14px;
+  }
+
+  .attachment-name,
+  .composer-attachment-name {
+    min-width: 0;
+    max-width: 260px;
+    overflow: hidden;
+    color: var(--text);
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .composer-attachment-name {
+    flex: 1 1 120px;
+  }
+
+  .message-attachment small,
+  .composer-attachment small,
+  .composer-attachment-state {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .message-attachment small,
+  .composer-attachment small {
+    color: var(--muted);
+  }
+
+  .composer-attachment-state {
+    color: var(--success);
+  }
+
+  .composer-attachment.uploading .composer-attachment-state {
+    color: var(--primary);
+  }
+
+  .composer-attachment.failed {
+    border-color: #fecaca;
+    background: #fff2f0;
+  }
+
+  .composer-attachment.failed .composer-attachment-state {
+    color: var(--danger);
+  }
+
+  .composer-attachment button {
+    width: 20px;
+    height: 20px;
+    min-height: 20px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: #64748b;
+  }
+
+  .composer-attachment button:hover:not(:disabled) {
+    background: #e7edf5;
+    color: var(--primary);
+  }
+
+  .composer-attachment button :global(svg) {
+    width: 12px;
+    height: 12px;
+  }
+
   .run-terminal-block {
     min-width: 0;
     overflow: hidden;
@@ -1473,6 +1929,13 @@
     background: var(--surface-2);
   }
 
+  .message-composer.dragging {
+    border-color: var(--primary);
+    border-style: dashed;
+    background: #f5f8ff;
+    box-shadow: 0 0 0 3px rgba(47, 95, 208, 0.12);
+  }
+
   .message-composer textarea {
     width: 100%;
     min-height: 64px;
@@ -1499,10 +1962,63 @@
     gap: 10px;
   }
 
-  .composer-actions span {
+  .composer-tools {
     min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .message-file-input {
+    display: none;
+  }
+
+  .attachment-button {
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: #64748b;
+  }
+
+  .attachment-button:hover:not(:disabled) {
+    border-color: #dbe3ee;
+    background: #f1f5f9;
+    color: var(--primary);
+  }
+
+  .attachment-button:disabled {
+    background: transparent;
+    color: #a8b2c0;
+  }
+
+  .attachment-button :global(svg) {
+    width: 15px;
+    height: 15px;
+  }
+
+  .composer-hint {
+    min-width: 0;
+    overflow: hidden;
     color: var(--muted);
     font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .composer-hint.uploading {
+    color: var(--primary);
+  }
+
+  .composer-hint.failed {
+    color: var(--danger);
   }
 
   .primary-action {

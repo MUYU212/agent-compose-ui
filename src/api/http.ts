@@ -14,7 +14,8 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
     const text = await response.text().catch(() => '');
     let messageText = text;
     try {
-      messageText = (JSON.parse(text) as { error?: string })?.error ?? text;
+      const payload = JSON.parse(text) as { error?: string; message?: string };
+      messageText = payload?.error ?? payload?.message ?? text;
     } catch {
       // body was not JSON; keep raw text
     }
