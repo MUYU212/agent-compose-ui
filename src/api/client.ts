@@ -16,7 +16,7 @@ import { ExecService, RunService } from '@chaitin-ai/agent-compose-client/agentc
 import { HealthService } from '@chaitin-ai/agent-compose-client/health/v1/health_connect.js';
 import { connectBaseUrl } from '../paths';
 
-const grpcWebTransport = createGrpcWebTransport({
+export const grpcWebTransport = createGrpcWebTransport({
   baseUrl: connectBaseUrl(),
 });
 

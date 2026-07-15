@@ -1,5 +1,5 @@
 import { capabilityClient, configClient } from './client';
-import { apiFetchJson } from './http';
+import { apiFetch, apiFetchJson } from './http';
 
 export type CapabilityGatewayConfig = {
   addr: string;

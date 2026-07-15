@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import AppstoreOutlined from '@ant-design/icons-svg/es/asn/AppstoreOutlined';
+  import ApartmentOutlined from '@ant-design/icons-svg/es/asn/ApartmentOutlined';
   import ExperimentOutlined from '@ant-design/icons-svg/es/asn/ExperimentOutlined';
   import MenuFoldOutlined from '@ant-design/icons-svg/es/asn/MenuFoldOutlined';
   import MenuUnfoldOutlined from '@ant-design/icons-svg/es/asn/MenuUnfoldOutlined';
@@ -22,7 +23,7 @@
   import LoginPage from './pages/LoginPage.svelte';
   import { stripAppBase, appPath } from './paths';
 
-  type Page = 'runs' | 'agents' | 'automation-tasks' | 'settings' | 'debug-run' | 'event-detail' | 'login';
+  type Page = 'runs' | 'agents' | 'automation-tasks' | 'workflows' | 'settings' | 'debug-run' | 'event-detail' | 'login';
 
   let debugRunId = '';
   let eventDetailId = '';
@@ -41,6 +42,10 @@
   let currentUsername = '';
   let authReady = false;
   let sidebarForcedByViewport = false;
+  let workflowsPagePromise: Promise<typeof import('./pages/WorkflowsPage.svelte')> | null = null;
+  let workflowDirty = false;
+  let workflowBusy = false;
+  let workflowLastLocation = '';
   const sidebarCollapsedStorageKey = 'agent-compose.sidebarCollapsed';
   const sidebarBreakpoint = 1440;
 
@@ -48,6 +53,7 @@
     runs: appPath('/runs'),
     agents: appPath('/agents'),
     'automation-tasks': appPath('/automation-tasks'),
+    workflows: appPath('/workflows'),
     settings: appPath('/settings'),
     'debug-run': appPath('/debug/runs'),
     'event-detail': appPath('/events'),
@@ -80,6 +86,9 @@
     }
     if (normalized === '/automation-tasks') {
       return 'automation-tasks';
+    }
+    if (normalized === '/workflows') {
+      return 'workflows';
     }
     if (normalized === '/settings') {
       return 'settings';
@@ -116,12 +125,44 @@
   }
 
   function navigate(page: Page): void {
+    if (page !== 'workflows' && !confirmWorkflowLeave()) return;
+    if (activePage === 'workflows' && page !== 'workflows') {
+      workflowDirty = false;
+      workflowBusy = false;
+    }
     activePage = page;
     const nextPath = pagePaths[page];
     const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (current !== nextPath) {
       history.pushState({ page }, '', nextPath);
     }
+  }
+
+  function loadWorkflowsPage(): Promise<typeof import('./pages/WorkflowsPage.svelte')> {
+    workflowsPagePromise ||= import('./pages/WorkflowsPage.svelte');
+    return workflowsPagePromise;
+  }
+
+  function confirmWorkflowLeave(): boolean {
+    if (activePage !== 'workflows') return true;
+    if (workflowBusy) {
+      window.alert('工作流操作正在进行，请等待完成后再离开。');
+      return false;
+    }
+    if (!workflowDirty) return true;
+    if (!window.confirm('当前工作流草稿尚未保存，确定离开吗？')) return false;
+    workflowDirty = false;
+    return true;
+  }
+
+  function updateWorkflowDirty(value: boolean): void {
+    workflowDirty = value;
+    if (value) workflowLastLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  }
+
+  function updateWorkflowBusy(value: boolean): void {
+    workflowBusy = value;
+    if (value) workflowLastLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   }
 
   function navigateToDebug(runId: string): void {
@@ -146,6 +187,7 @@
   const navItems: Array<{ page: Page; label: string; icon: IconDefinition }> = [
     { page: 'agents', label: '智能体', icon: RobotOutlined },
     { page: 'automation-tasks', label: '自动化任务', icon: ExperimentOutlined },
+    { page: 'workflows', label: '工作流', icon: ApartmentOutlined },
     { page: 'runs', label: '运行中心', icon: PlayCircleOutlined },
     { page: 'settings', label: '系统配置', icon: SettingOutlined },
   ];
@@ -169,7 +211,16 @@
     mediaQuery.addEventListener('change', applyViewportSidebar);
     void bootstrap();
     const syncFromLocation = () => {
-      activePage = pageFromPath(stripAppBase(window.location.pathname));
+      const nextPage = pageFromPath(stripAppBase(window.location.pathname));
+      if (activePage === 'workflows' && nextPage !== 'workflows' && !confirmWorkflowLeave()) {
+        history.pushState({ page: 'workflows' }, '', workflowLastLocation || pagePaths.workflows);
+        return;
+      }
+      if (activePage === 'workflows' && nextPage !== 'workflows') {
+        workflowDirty = false;
+        workflowBusy = false;
+      }
+      activePage = nextPage;
       if (activePage === 'login') {
         authReady = true;
         stopGlobalWatches();
@@ -470,7 +521,7 @@
     </nav>
   </aside>
 
-  <main>
+  <main class:workflow-main={activePage === 'workflows'}>
     <header class="top-statusbar">
       <div class="top-status-left">
         <span class="status-dot" class:bad={Boolean(statusError)} class:loading={statusLoading}></span>
@@ -491,13 +542,25 @@
         <button class="avatar-menu" title={currentUsername || '未登录'}><span>{userBadge(currentUsername)}</span><b>{currentUsername || '未登录'}</b></button>
       </div>
     </header>
-    <section class="content">
+    <section class="content" class:workflow-content={activePage === 'workflows'}>
       {#if activePage === 'runs'}
         <RunsPage on:debug={(event) => navigateToDebug(event.detail)} />
       {:else if activePage === 'agents'}
         <AgentsPage />
       {:else if activePage === 'automation-tasks'}
         <AutomationTasksPage />
+      {:else if activePage === 'workflows'}
+        {#await loadWorkflowsPage()}
+          <div class="page-loading">正在加载工作流...</div>
+        {:then module}
+          {@const WorkflowsPageComponent = module.default}
+          <WorkflowsPageComponent
+            on:dirtyChange={(event) => updateWorkflowDirty(event.detail)}
+            on:busyChange={(event) => updateWorkflowBusy(event.detail)}
+          />
+        {:catch loadError}
+          <div class="alert">{loadError instanceof Error ? loadError.message : String(loadError)}</div>
+        {/await}
       {:else if activePage === 'settings'}
         <SettingsPage />
       {:else}

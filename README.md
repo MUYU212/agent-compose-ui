@@ -4,8 +4,10 @@ Web UI for [agent-compose](https://github.com/chaitin/agent-compose) — a Svelt
 
 The API client is consumed from the published package
 [`@chaitin-ai/agent-compose-client`](https://www.npmjs.com/package/@chaitin-ai/agent-compose-client),
-which is generated from the backend's `proto/`. This repo contains no proto or
-generated code.
+which is generated from the backend's `proto/`. Until the published package
+contains the v2 Workflow services, those two generated modules are temporarily
+vendored under `src/generated`; see [the generated client note](src/generated/README.md).
+Do not use a local `file:` npm dependency for this bridge.
 
 ## Develop
 
@@ -71,3 +73,7 @@ The compact desktop range
 (`901–1599px`) deliberately lets the picker shrink between `200px` and `280px`;
 do not reintroduce fixed minimum widths for both workbench columns. Run
 `npm run check:ui` and confirm the boundary behavior in a real browser.
+
+For the workflow editor, also verify `360`, `900`, `1200`, and `1440` widths.
+Below `1200px`, the node catalog and inspector are mutually exclusive overlays;
+at phone width each overlay fills the editor while the canvas keeps its viewport.

@@ -546,6 +546,11 @@ main {
   background-size: 22px 22px;
 }
 
+main.workflow-main {
+  height: 100vh;
+  min-height: 0;
+}
+
 .top-statusbar {
   min-width: 0;
   display: grid;
@@ -761,6 +766,19 @@ small,
      vertical middle, leaving large gaps (most visible with little/no data). */
   align-content: start;
   gap: 10px;
+}
+
+.content.workflow-content {
+  align-content: stretch;
+  overflow: auto;
+}
+
+.page-loading {
+  min-height: 240px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: var(--font-size-sm);
 }
 
 .metrics,
@@ -7833,6 +7851,19 @@ button.llm-model-empty {
 
   .top-status-actions {
     justify-content: flex-start;
+  }
+
+  main.workflow-main .top-statusbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  main.workflow-main .top-status-metrics {
+    display: none;
+  }
+
+  main.workflow-main .top-status-actions {
+    justify-content: flex-end;
   }
 
   .home-commandbar {

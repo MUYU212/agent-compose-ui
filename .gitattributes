@@ -1,0 +1,2 @@
+# Keep vendored protobuf output byte-for-byte identical to the backend generator.
+src/generated/agentcompose/v2/*.ts whitespace=-blank-at-eof
